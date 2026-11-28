@@ -1,0 +1,27 @@
+# ============================================================================
+# dsh-bili-vix —— DSH bundle patch
+# ----------------------------------------------------------------------------
+# 把 bili-vix 面板挂进 Web profile：
+#   dsh plugin --profile web add link:/绝对路径/dsh-bili-vix
+# 或发布后：
+#   dsh plugin --profile web add dsh-bili-vix
+#
+# 用户配置（UP 列表 / 区间 / 模型）存在插件自己的 config 里，设置面板可改；
+# 这里只放默认值，改这里要重启。
+# ============================================================================
+
+- insert:
+    - id: bili-vix
+      name: dsh-bili-vix
+      config:
+        enabled: true
+        ups: []
+        bands:
+          extreme_fear: 20
+          fear: 40
+          greed: 60
+          extreme_greed: 80
+        refreshHours: [9, 21]
+        maxVideosPerUp: 6
+        alpha: 0.5
+        decay: 1.2

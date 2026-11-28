@@ -1,0 +1,32 @@
+{
+  "name": "dsh-bili-vix",
+  "version": "0.7.11",
+  "description": "DSH 插件：把 B 站财经 UP 的每日视频合成情绪恐贪指数（bili-vix）。可折叠小窗曲线、SQLite 本地库、扫码登录与一键装 CLI、UP 模糊搜索、区间自动标定、定时刷新可配",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "bilibili",
+    "vix",
+    "sentiment"
+  ],
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "panel.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}
