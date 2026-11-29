@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.15'
+const VERSION = '0.7.16'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -49,7 +49,7 @@ const DEFAULT_CONFIG = {
   calibrateDays: 180,    // 自动调区间回溯天数
   alpha: 0.5,
   decay: 1.2,
-  gain: 1.5,             // 灵敏度：指数 = 50 + D × gain（越大波动越明显）
+  gain: 1.5,             // 灵敏度：指数 = 50 + 50·tanh(D·gain/50)（越大波动越明显，且不会越界）
   smoothDays: 1,         // 平滑：>1 时对日值做 EMA（1 = 不平滑）
   transcribeEnabled: true,     // 没字幕时用 bili video transcribe 本地/云端转写
   transcribeMaxMinutes: 20,    // 超过这个时长就不转，防止浪费算力
@@ -868,7 +868,9 @@ export function aggregateStore(store) {
     const D = den ? num / den : 0
     const gain = Math.max(0.2, Math.min(5, Number(cfg.gain) || 1.5))
     // tanh 软压缩：越靠边界压得越狠，永远不会硬撞 0/100（原来的线性+硬夹会把单样本日打成二值）
-    const value = Math.round((50 + 50 * Math.tanh((D * gain) / 50)) * 100) / 100
+    // tanh 本身有界；再夹到 0.01~99.99，四舍五入后也不会显示成 0 或 100
+    const raw = Math.round((50 + 50 * Math.tanh((D * gain) / 50)) * 100) / 100
+    const value = Math.min(99.99, Math.max(0.01, raw))
     store.upsertDay({
       day,
       value,
