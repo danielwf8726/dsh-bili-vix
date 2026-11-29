@@ -80,5 +80,14 @@ try {
 check('panel.js 能完整执行（无未定义变量/语法错）', err === null, err ? `${err.name}: ${err.message}` : '')
 check('挂载了面板根节点', document.body.children.some((c) => c && c.id === 'bili-vix-panel'))
 
+// 勾选框（用模型 / 走势校准 / 语音转写）都得在设置里渲染出来
+{
+  const all2 = []
+  const walk2 = (n) => { all2.push(n); (n.children || []).forEach(walk2) }
+  document.body.children.forEach(walk2)
+  const boxes = all2.filter((n) => n.tagName === 'input' && n.type === 'checkbox')
+  check('设置里有 3 个勾选框', boxes.length >= 3, String(boxes.length))
+}
+
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)

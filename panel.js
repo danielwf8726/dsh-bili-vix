@@ -623,6 +623,7 @@
     inCalDays.value = c.calibrateDays || 180
     chkRefresh.checked = !!c.refreshEnabled
     chkModel.checked = !!c.useModel
+    chkCtx.checked = c.marketContext !== false
     chkTranscribe.checked = c.transcribeEnabled !== false
     inTrMinutes.value = c.transcribeMaxMinutes || 20
     if (state.config && (catalog.providers || []).length) fillModelSelects()
