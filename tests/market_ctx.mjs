@@ -62,3 +62,19 @@ check('关掉开关就不校准', off.subtitle_pol === 0, String(off.subtitle_po
 aggregateStore(store)
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)
+
+// 范围检查：四路情绪都顶格时，s 和 D 都不越界
+{
+  const { Store: S2, scoreStore: score2, aggregateStore: agg2 } = await import('../index.js')
+  const s2 = new S2()
+  s2.setConfig({ ups: [{ uid: '1', name: 'U', weight: 1 }], maxPerDay: 5, marketContext: false })
+  s2.upsertCalendar(['2026-11-27'])
+  s2.upsertVideo({ bvid: 'BVmax', mid: '1', uname: 'U', title: '涨停 涨 牛 冲', pubdate: '2026-11-27T10:00:00+08:00', view: 9999999, like_n: 1, coin: 1, fav: 1, reply: 1, danmaku: 1 })
+  s2.upsertText({ bvid: 'BVmax', subtitle: '涨停 涨 牛 冲 突破 新高 满仓 抄底 上车 加仓', comments: ['涨停 涨 牛 冲'], danmaku: ['涨停 涨'] })
+  await score2(s2)
+  agg2(s2)
+  const row = s2.mode === 'sqlite' ? s2.db.prepare("SELECT value FROM daily_index WHERE day='2026-11-27'").get() : s2.data.daily_index['2026-11-27']
+  const sc = s2.mode === 'sqlite' ? s2.db.prepare("SELECT subtitle_pol FROM scores WHERE bvid='BVmax'").get() : s2.data.scores.BVmax
+  check('顶格情绪 s 不超 ±100', Math.abs(sc.subtitle_pol) <= 100, String(sc.subtitle_pol))
+  check('顶格指数不超 0~100', row.value >= 0 && row.value <= 100, String(row.value))
+}

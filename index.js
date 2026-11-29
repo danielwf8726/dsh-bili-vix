@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.11'
+const VERSION = '0.7.12'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -770,6 +770,7 @@ export async function scoreStore(store) {
 // ─────────────────────────────────────────────────────────────── 合成
 
 const W = { sub: 0.40, com: 0.25, dm: 0.20, ti: 0.10 }
+const W_SUM = W.sub + W.com + W.dm + W.ti   // 0.95 → 归一化后每项权重之和才等于 1
 
 function bandOf(v, bands) {
   if (v < bands.extreme_fear) return '极度恐慌'
@@ -847,9 +848,10 @@ export function aggregateStore(store) {
     let polSum = 0
     let arSum = 0
     items.forEach((it, rank) => {
-      const pol = W.sub * (it.subtitle_pol || 0) + W.com * (it.comment_pol || 0)
-        + W.dm * (it.danmaku_pol || 0) + W.ti * (it.title_pol || 0)
-      const s = pol * ((it.arousal ?? 50) / 100)
+      const pol = (W.sub * (it.subtitle_pol || 0) + W.com * (it.comment_pol || 0)
+        + W.dm * (it.danmaku_pol || 0) + W.ti * (it.title_pol || 0)) / W_SUM
+      // 四路情绪已各自夹在 ±100，归一化后 pol∈[-100,100]，乘热度仍在 ±100 内
+      const s = Math.max(-100, Math.min(100, pol * ((it.arousal ?? 50) / 100)))
       const w = Math.max(Number(it.view) || 1, 1) ** Number(cfg.alpha || 0.5)
         * Number(cfg.decay || 1.2) ** rank
         * (upWeight.get(String(it.mid)) || 1)
