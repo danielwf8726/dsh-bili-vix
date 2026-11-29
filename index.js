@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.14'
+const VERSION = '0.7.15'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -388,7 +388,7 @@ export class Store {
   marketCtx(day) {
     if (!day) return null
     if (this.mode === 'sqlite') {
-      const row = this.db.prepare('SELECT day,close,open,high,low FROM prices WHERE day<=? ORDER BY day DESC LIMIT 1').get(day)
+      const row = this.db.prepare('SELECT day,close,open,high,low FROM prices WHERE day=?').get(day)
       if (!row) return null
       const prev = this.db.prepare('SELECT close FROM prices WHERE day<? ORDER BY day DESC LIMIT 1').get(row.day)
       const hi = Number(row.high)
@@ -399,9 +399,8 @@ export class Store {
       return { day: row.day, changePct, closePos }
     }
     const days = Object.keys(this.data.prices || {}).sort()
-    const upto = days.filter((d) => d <= day)
-    if (!upto.length) return null
-    const d = upto[upto.length - 1]
+    if (!days.includes(day)) return null
+    const d = day
     const i = days.indexOf(d)
     const close = Number(this.data.prices[d])
     const prev = i > 0 ? Number(this.data.prices[days[i - 1]]) : null
@@ -831,7 +830,9 @@ export function aggregateStore(store) {
     byUp.get(mid).push(r)
   }
 
-  const days = [...byDay.keys()].sort()
+  // 还没到的那一天不画（周末视频归到下个交易日，但那天没开盘就没指数）
+  const todayStr = new Date().toLocaleDateString('sv-SE')
+  const days = [...byDay.keys()].filter((d) => d <= todayStr).sort()
   const totalUps = upSet.size || new Set(rows.map((r) => String(r.mid))).size || 1
   let n = 0
 

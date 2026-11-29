@@ -32,14 +32,14 @@ check('无日历时周六顺延到周一', nextTradingDay('2026-11-21', new Set(
 check('无日历时周日照旧顺延', nextTradingDay('2026-11-22', new Set()) === '2026-11-23')
 check('无日历时工作日不动', nextTradingDay('2026-11-20', new Set()) === '2026-11-20')
 // 日历只到上周时，本周末的视频不能变成空串（否则会被静默丢掉）
-const staleCal = new Set(['2026-11-26', '2026-11-27'])
-check('日历过期的周末视频仍能落到下周一', nextTradingDay('2026-11-29', staleCal) === '2026-11-30',
-  nextTradingDay('2026-11-29', staleCal))
-check('日历过期的工作日视频不丢', nextTradingDay('2026-12-01', staleCal) === '2026-12-01')
+const staleCal = new Set(['2026-11-19', '2026-11-20'])
+check('日历过期的周末视频仍能落到下周一', nextTradingDay('2026-11-22', staleCal) === '2026-11-23',
+  nextTradingDay('2026-11-22', staleCal))
+check('日历过期的工作日视频不丢', nextTradingDay('2026-11-24', staleCal) === '2026-11-24')
 
-store.upsertCalendar(['2026-11-27', '2026-11-30'])
-check('周六归到下周一', nextTradingDay('2026-11-28', store.tradingDays()) === '2026-11-30')
-check('交易日不变', nextTradingDay('2026-11-27', store.tradingDays()) === '2026-11-27')
+store.upsertCalendar(['2026-11-20', '2026-11-23'])
+check('周六归到下周一', nextTradingDay('2026-11-21', store.tradingDays()) === '2026-11-23')
+check('交易日不变', nextTradingDay('2026-11-20', store.tradingDays()) === '2026-11-20')
 
 const mk = (bvid, mid, iso, text, view = 10000) => {
   store.upsertVideo({
@@ -50,14 +50,14 @@ const mk = (bvid, mid, iso, text, view = 10000) => {
 }
 
 // 周五：UP1 三条（上限 2 → 留最新两条），UP2 一条
-mk('BVfri1', '1', '2026-11-27T09:00:00+08:00', '突破新高，加仓干', 1000)
-mk('BVfri2', '1', '2026-11-27T12:00:00+08:00', '冲，利好', 2000)
-mk('BVfri3', '1', '2026-11-27T20:00:00+08:00', '抄底，反弹', 3000)
-mk('BVfri4', '2', '2026-11-27T15:00:00+08:00', '跌停，割肉', 1500)
+mk('BVfri1', '1', '2026-11-20T09:00:00+08:00', '突破新高，加仓干', 1000)
+mk('BVfri2', '1', '2026-11-20T12:00:00+08:00', '冲，利好', 2000)
+mk('BVfri3', '1', '2026-11-20T20:00:00+08:00', '抄底，反弹', 3000)
+mk('BVfri4', '2', '2026-11-20T15:00:00+08:00', '跌停，割肉', 1500)
 // 周六：UP1 一条 → 应归到周一
-mk('BVsat1', '1', '2026-11-28T11:00:00+08:00', '恐慌，清仓', 1200)
+mk('BVsat1', '1', '2026-11-21T11:00:00+08:00', '恐慌，清仓', 1200)
 // 周一：只有 UP1（UP2 缺播）
-mk('BVmon1', '1', '2026-11-30T10:00:00+08:00', '完蛋，跑路', 1300)
+mk('BVmon1', '1', '2026-11-23T10:00:00+08:00', '完蛋，跑路', 1300)
 
 store.setConfig({
   ups: [{ uid: '1', name: 'UP1', weight: 1 }, { uid: '2', name: 'UP2', weight: 1 }],
@@ -73,8 +73,8 @@ const rows = store.mode === 'sqlite'
   ? store.db.prepare('SELECT * FROM daily_index ORDER BY day').all()
   : Object.values(store.data.daily_index).sort((a, b) => (a.day < b.day ? -1 : 1))
 
-const fri = rows.find((r) => r.day === '2026-11-27')
-const mon = rows.find((r) => r.day === '2026-11-30')
+const fri = rows.find((r) => r.day === '2026-11-20')
+const mon = rows.find((r) => r.day === '2026-11-23')
 check('周六视频进了周一', mon && mon.n_videos >= 2, `周一 ${mon?.n_videos} 条`)
 check('周五每 UP 每天上限生效', fri.n_videos === 3, `周五 ${fri.n_videos} 条（2+1）`)
 check('周五两个 UP 都开播 → 覆盖率 1', fri.coverage === 1 && fri.carrying === 0, `${fri.coverage}/${fri.carrying}`)
@@ -86,11 +86,11 @@ check('缺播那天照样有强度', mon.intensity !== null, String(mon.intensit
 store.setConfig({ minCoverage: 0 })
 aggregateStore(store)
 // 库里残留的非交易日点应被清掉
-store.upsertDay({ day: '2026-11-28', value: 55, intensity: 50, direction: 0, n_videos: 1, n_ups: 1, band: '中性', coverage: 1, carrying: 0 })
+store.upsertDay({ day: '2026-11-21', value: 55, intensity: 50, direction: 0, n_videos: 1, n_ups: 1, band: '中性', coverage: 1, carrying: 0 })
 aggregateStore(store)
 const leftover = store.mode === 'sqlite'
-  ? store.db.prepare("SELECT COUNT(*) c FROM daily_index WHERE day = '2026-11-28'").get().c
-  : (store.data.daily_index['2026-11-28'] ? 1 : 0)
+  ? store.db.prepare("SELECT COUNT(*) c FROM daily_index WHERE day = '2026-11-21'").get().c
+  : (store.data.daily_index['2026-11-21'] ? 1 : 0)
 check('重算后清掉非交易日残留点', leftover === 0, String(leftover))
 const rows2 = store.mode === 'sqlite'
   ? store.db.prepare('SELECT * FROM daily_index ORDER BY day').all()
