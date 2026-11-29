@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.13'
+const VERSION = '0.7.14'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -866,7 +866,8 @@ export function aggregateStore(store) {
     })
     const D = den ? num / den : 0
     const gain = Math.max(0.2, Math.min(5, Number(cfg.gain) || 1.5))
-    const value = Math.round(Math.max(0, Math.min(100, 50 + D * gain)) * 100) / 100
+    // tanh 软压缩：越靠边界压得越狠，永远不会硬撞 0/100（原来的线性+硬夹会把单样本日打成二值）
+    const value = Math.round((50 + 50 * Math.tanh((D * gain) / 50)) * 100) / 100
     store.upsertDay({
       day,
       value,

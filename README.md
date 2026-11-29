@@ -138,7 +138,7 @@ dsh plugin --profile web add link:/绝对路径/dsh-bili-vix
 | `ups` | `[]` | `[{uid,name,weight}]`；权重在合成时生效，改完点「重绘」 |
 | `maxPerDay` | 2 | 每个 UP 每个交易日**只留最新 X 条**，其余不落库 |
 | `bands` | 20/40/60/80 | 四档阈值（极度恐慌/恐慌/贪婪/极度贪婪） |
-| `gain` | 1.5 | 灵敏度：指数 = 50 + D × gain，越大波动越明显 |
+| `gain` | 1.5 | 灵敏度：指数 = 50 + 50 × tanh(D × gain / 50)，越大波动越明显，但不会硬撞 0/100 |
 | `smoothDays` | 1 | 显示层平滑（EMA），只影响画图；库里存原始值 |
 | `chartDays` | 60 | 曲线展示天数 |
 | `refreshEnabled` / `refreshTimes` | true / `["09:30","21:30"]` | 定时开关与时间点 |

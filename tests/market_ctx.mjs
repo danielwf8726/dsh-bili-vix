@@ -60,6 +60,23 @@ const off = store.mode === 'sqlite'
 check('关掉开关就不校准', off.subtitle_pol === 0, String(off.subtitle_pol))
 
 aggregateStore(store)
+// tanh 软压缩：极端输入也不会硬撞 0/100
+{
+  const { Store: S3, aggregateStore: agg3 } = await import('../index.js')
+  const s3 = new S3()
+  // 前面的用例已经往同一个库里塞过数据，先清干净再测极端值
+  s3.db.exec('DELETE FROM videos; DELETE FROM scores; DELETE FROM texts; DELETE FROM daily_index;')
+  s3.setConfig({ ups: [{ uid: '1', name: 'U', weight: 1 }], maxPerDay: 5, marketContext: false, gain: 5 })
+  s3.upsertCalendar(['2026-11-27'])
+  s3.upsertVideo({ bvid: 'BVext', mid: '1', uname: 'U', title: '跌 崩 割肉', pubdate: '2026-11-27T10:00:00+08:00', view: 9999999, like_n: 1, coin: 1, fav: 1, reply: 1, danmaku: 1 })
+  s3.upsertText({ bvid: 'BVext', subtitle: '跌停 崩盘 割肉 清仓 套牢 破位 跳水 腰斩 踩雷 完蛋', comments: ['跌 崩 割肉'], danmaku: ['崩盘'] })
+  const { scoreStore: score3 } = await import('../index.js')
+  await score3(s3)
+  agg3(s3)
+  const v = s3.mode === 'sqlite' ? s3.db.prepare("SELECT value FROM daily_index WHERE day='2026-11-27'").get().value : s3.data.daily_index['2026-11-27'].value
+  check('极端看空也留在 0 以上（不硬撞 0）', v > 0 && v < 50, String(v))
+}
+
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)
 
