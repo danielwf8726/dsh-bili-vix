@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.12'
+const VERSION = '0.7.13'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -781,26 +781,30 @@ function bandOf(v, bands) {
 }
 
 /** 把某天对到「当天或之后最近的交易日」；没有日历数据时按周一~周五粗糙判断 */
+/** 没有交易日历时（或日历还没覆盖到这一天）的退化规则：周末顺延到下一个工作日 */
+function rollWeekend(day) {
+  const d = new Date(`${day}T00:00:00Z`)
+  if (Number.isNaN(d.getTime())) return day
+  for (let i = 0; i < 7; i += 1) {
+    const wd = d.getUTCDay()
+    if (wd !== 0 && wd !== 6) return d.toISOString().slice(0, 10)
+    d.setUTCDate(d.getUTCDate() + 1)
+  }
+  return day
+}
+
 export function nextTradingDay(day, cal) {
   if (!day) return ''
-  if (!cal || cal.size === 0) {
-    // 没交易日历时至少把周末顺延到周一，别让周六周日单独成点
-    const d = new Date(`${day}T00:00:00Z`)
-    if (Number.isNaN(d.getTime())) return day
-    for (let i = 0; i < 7; i += 1) {
-      const wd = d.getUTCDay()
-      if (wd !== 0 && wd !== 6) return d.toISOString().slice(0, 10)
-      d.setUTCDate(d.getUTCDate() + 1)
-    }
-    return day
-  }
+  if (!cal || cal.size === 0) return rollWeekend(day)
   if (cal.has(day)) return day
   const d = new Date(`${day}T00:00:00Z`)
+  if (Number.isNaN(d.getTime())) return day
   for (let i = 1; i <= 7; i += 1) {
     const nd = new Date(d.getTime() + i * 86400e3).toISOString().slice(0, 10)
     if (cal.has(nd)) return nd
   }
-  return ''
+  // 日历只更新到上周（周末/节假日拉不到新数据）时，别把今天的视频丢成空字符串
+  return rollWeekend(day)
 }
 
 export function aggregateStore(store) {
@@ -1154,8 +1158,11 @@ export async function primeCalendar(store, days = 260) {
   try {
     const cutoff = new Date(Date.now() - days * 86400e3).toISOString().slice(0, 10)
     const needOhlc = store.needsOhlc(cutoff)
-    if (store.tradingDays().size > 0 && !needOhlc) return true
-    await ensurePrices(store, days, { force: needOhlc })
+    const calSet = store.tradingDays()
+    const today = new Date().toISOString().slice(0, 10)
+    const staleCal = calSet.size > 0 && [...calSet].reduce((m, d) => (d > m ? d : m), '') < today
+    if (calSet.size > 0 && !needOhlc && !staleCal) return true
+    await ensurePrices(store, days, { force: needOhlc || staleCal })
     const ok = store.tradingDays().size > 0
     log(ok ? `交易日历就绪：${store.tradingDays().size} 天` : '交易日历仍为空，按周末顺延处理')
     return ok

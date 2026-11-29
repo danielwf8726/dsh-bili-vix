@@ -7,7 +7,7 @@
 (function () {
   const API = '/api/bili-vix'
   // 面板是从磁盘实时读的，服务端要重启才会换；版本对不上就提示重启，别再让按钮 404
-  const PANEL_MIN_SERVER = '0.7.12'
+  const PANEL_MIN_SERVER = '0.7.13'
   const verNum = (v) => String(v).split('.').map((x) => Number(x) || 0)
   const verLess = (a, b) => {
     const x = verNum(a); const y = verNum(b)

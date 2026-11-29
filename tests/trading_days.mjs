@@ -31,6 +31,11 @@ check('无日历时周六顺延到周一', nextTradingDay('2026-11-21', new Set(
   nextTradingDay('2026-11-21', new Set()))
 check('无日历时周日照旧顺延', nextTradingDay('2026-11-22', new Set()) === '2026-11-23')
 check('无日历时工作日不动', nextTradingDay('2026-11-20', new Set()) === '2026-11-20')
+// 日历只到上周时，本周末的视频不能变成空串（否则会被静默丢掉）
+const staleCal = new Set(['2026-11-26', '2026-11-27'])
+check('日历过期的周末视频仍能落到下周一', nextTradingDay('2026-11-29', staleCal) === '2026-11-30',
+  nextTradingDay('2026-11-29', staleCal))
+check('日历过期的工作日视频不丢', nextTradingDay('2026-12-01', staleCal) === '2026-12-01')
 
 store.upsertCalendar(['2026-11-27', '2026-11-30'])
 check('周六归到下周一', nextTradingDay('2026-11-28', store.tradingDays()) === '2026-11-30')
