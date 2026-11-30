@@ -147,7 +147,7 @@ dsh plugin --profile web add link:/绝对路径/dsh-bili-vix
 | `transcribeEnabled` | true | 没字幕时用 `bili video transcribe` 转写（不烧模型） |
 | `keepRawDays` / `autoCleanup` | 7 / true | 原文保留天数 / 每次跑完自动清理 |
 | `autoPurgeDemo` | true | 有真实数据后自动清掉演示数据 |
-| `backfillDays` | 30 | 采集窗口：只关注过去 N 天（往回抓 N 天，更早的记录跑完后自动删） |
+| `backfillDays` | 30 | 采集窗口：只关注过去 N 个**交易日**（往回抓这些交易日，更早的整条记录跑完后自动删） |
 | `alpha` / `decay` | 0.5 / 1.2 | 播放量权重指数 / 晚发视频加权 |
 
 ---

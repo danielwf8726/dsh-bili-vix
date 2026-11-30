@@ -7,7 +7,7 @@
 (function () {
   const API = '/api/bili-vix'
   // 面板是从磁盘实时读的，服务端要重启才会换；版本对不上就提示重启，别再让按钮 404
-  const PANEL_MIN_SERVER = '0.7.21'
+  const PANEL_MIN_SERVER = '0.7.22'
   const verNum = (v) => String(v).split('.').map((x) => Number(x) || 0)
   const verLess = (a, b) => {
     const x = verNum(a); const y = verNum(b)
@@ -336,9 +336,9 @@
     labeledRow('灵敏度 0.2–5', inGain, null, '倍'),
     labeledRow('平滑', inSmooth, null, '日'),
     labeledRow('原始文本保留', inKeepRaw, btnClean, '天'),
-    labeledRow('采集窗口', inRefetchDays, btnPrune, '天'),
+    labeledRow('采集窗口', inRefetchDays, btnPrune, '个交易日'),
   )
-  const dataHint = el('div', 'bvx-tag', '清理：只删原文/字幕，分数和曲线留着；采集窗口＝只关注过去 N 天：往回抓 N 天，更早的记录跑完后自动删掉（保留窗口跟着它走）。')
+  const dataHint = el('div', 'bvx-tag', '清理：只删原文/字幕，分数和曲线留着；采集窗口＝只关注过去 N 个交易日：往回抓这些交易日，更早的记录跑完后自动删掉（保留窗口跟着它走）。')
   dataHint.style.marginTop = '2px'
   secData.append(dataHint)
 
@@ -871,7 +871,7 @@
 
   btnPrune.addEventListener('click', async () => {
     if (btnPrune.disabled) return
-    const okDel = await askConfirm('清一次？', '会按「采集窗口 N 天」删掉更早的整条记录（含分数与文本），再删每 UP 每天超量部分，删掉就找不回来了。')
+    const okDel = await askConfirm('清一次？', '会按「采集窗口 N 个交易日」删掉更早的整条记录（含分数与文本），再删每 UP 每天超量部分，删掉就找不回来了。')
     if (!okDel) return
     setBusy(true)
     if (!logOn) toggleLog()

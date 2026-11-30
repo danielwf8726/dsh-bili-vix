@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.21'
+const VERSION = '0.7.22'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -806,6 +806,16 @@ export function nextTradingDay(day, cal) {
   return rollWeekend(day)
 }
 
+/** 往回数 N 个交易日，返回窗口起始日（日历不够时退回 N 个自然日） */
+export function tradingWindowStart(store, days) {
+  const n = Math.max(1, Number(days) || 1)
+  const today = new Date().toLocaleDateString('sv-SE')
+  const cal = [...(store.tradingDays ? store.tradingDays() : [])].filter((d) => d <= today).sort()
+  if (cal.length >= n) return cal[cal.length - n]
+  if (cal.length) return cal[0]
+  return new Date(Date.now() - n * 86400e3).toISOString().slice(0, 10)
+}
+
 export function aggregateStore(store) {
   const cfg = store.getConfig()
   const rows = store.allVideosWithScore()
@@ -1313,7 +1323,7 @@ let LAST = { at: null, ok: null, message: '还没跑过', videos: 0, days: 0 }
 export function trimWindow(store, days) {
   const n = Number(days) || 0
   if (n <= 0) return { removed: 0, trimmed: 0 }
-  const cutoff = new Date(Date.now() - n * 86400e3).toISOString().slice(0, 10)
+  const cutoff = tradingWindowStart(store, n)
   const removed = store.pruneOlderThan(cutoff)
   const trimmed = store.trimPerDay(store.getConfig().maxPerDay)
   if (removed || trimmed) log(`自动清旧数据：早于 ${cutoff} 删 ${removed} 条，超量删 ${trimmed} 条`)
@@ -1446,8 +1456,8 @@ export async function backfillNewUps(store, { days = 30, uid = '' } = {}) {
     const n0 = aggregateStore(store)
     return { ok: true, added: 0, freshUps: [], scored: 0, days: n0 }
   }
-  const since = new Date(Date.now() - Math.max(1, Number(days) || 30) * 86400e3).toISOString().slice(0, 10)
-  log(`补新 UP：${fresh.length} 个，回溯 ${days} 天（${fresh.map((u) => u.name || u.uid).join('、')}）`)
+  const since = tradingWindowStart(store, days)
+  log(`补新 UP：${fresh.length} 个，回溯 ${days} 个交易日（自 ${since}）（${fresh.map((u) => u.name || u.uid).join('、')}）`)
   BACKFILL = { running: true, at: new Date().toISOString(), done: 0, total: fresh.length, message: `补新 UP ${days} 天…`, days }
   const stats = await collectStore(store, {
     sinceDay: since,
@@ -1478,8 +1488,8 @@ export async function refetchAll(store, { days = 7 } = {}) {
   const cfg = store.getConfig()
   const ups = (cfg.ups || []).filter((u) => u && (u.uid || u.mid))
   if (!ups.length) return { ok: false, error: '先加至少一个 UP' }
-  const since = new Date(Date.now() - Math.max(1, Number(days) || 7) * 86400e3).toISOString().slice(0, 10)
-  log(`重新采集：回溯 ${days} 天，${ups.length} 个 UP（强制重抓文本）`)
+  const since = tradingWindowStart(store, days)
+  log(`重新采集：回溯 ${days} 个交易日（自 ${since}），${ups.length} 个 UP（强制重抓文本）`)
   BACKFILL = { running: true, at: new Date().toISOString(), done: 0, total: ups.length, message: `重新采集 ${days} 天…`, days }
   const stats = await collectStore(store, {
     sinceDay: since,
