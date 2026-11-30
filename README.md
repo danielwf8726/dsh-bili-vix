@@ -8,7 +8,11 @@
 > 与 CBOE VIX 无关，是「散户情绪统计」；与哔哩哔哩官方无关。
 > 不构成投资建议。
 
-![面板](data-panel.png)
+![曲线](curve.png)
+
+![设置页](data-panel.png)
+
+<sub>上图：曲线视图（四档虚线 20/40/60/80，悬停看当天数值与样本量）；下图：同一面板的设置页。</sub>
 
 ---
 
@@ -240,6 +244,7 @@ dsh-bili-vix/
 ├─ README.md
 ├─ LICENSE
 ├─ data-panel.png
+├─ curve.png
 └─ tests/              # 13 个自测 + mock-bili.mjs + preview.mjs
 ```
 

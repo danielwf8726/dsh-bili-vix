@@ -7,7 +7,7 @@
 (function () {
   const API = '/api/bili-vix'
   // 面板是从磁盘实时读的，服务端要重启才会换；版本对不上就提示重启，别再让按钮 404
-  const PANEL_MIN_SERVER = '0.7.22'
+  const PANEL_MIN_SERVER = '0.7.23'
   const verNum = (v) => String(v).split('.').map((x) => Number(x) || 0)
   const verLess = (a, b) => {
     const x = verNum(a); const y = verNum(b)
@@ -353,7 +353,7 @@
   // 底部：保存 / 重打分 / 重绘 / 重新采集 / 重载 / 返回 同一行
   const actionsRow = el('div', 'bvx-actions')
   actionsRow.append(btnSave, btnRescore, btnRedraw, btnRefetch, btnReload, btnBack)
-  const actionsHint = el('div', 'bvx-tag', '重绘：只按库里分数重算，不联网。重新采集：按上面「重抓最近 N 天」重抓文本，再全量重打分。')
+  const actionsHint = el('div', 'bvx-tag', '重绘：只按库里分数重算，不联网。重新采集：按「采集窗口 N 个交易日」重抓文本，再全量重打分。')
   actionsHint.style.marginTop = '6px'
   saveRow.append(actionsRow, refetchStatus, actionsHint)
 
