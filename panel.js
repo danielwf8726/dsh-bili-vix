@@ -7,7 +7,7 @@
 (function () {
   const API = '/api/bili-vix'
   // 面板是从磁盘实时读的，服务端要重启才会换；版本对不上就提示重启，别再让按钮 404
-  const PANEL_MIN_SERVER = '0.7.19'
+  const PANEL_MIN_SERVER = '0.7.20'
   const verNum = (v) => String(v).split('.').map((x) => Number(x) || 0)
   const verLess = (a, b) => {
     const x = verNum(a); const y = verNum(b)
@@ -327,7 +327,7 @@
   const btnRedraw = el('button', 'bvx-btn2', '重绘')
   const btnRefetch = el('button', 'bvx-btn2', '重新采集')
   const btnClean = el('button', 'bvx-btn2', '清理')
-  const btnPrune = el('button', 'bvx-btn2', '清旧数据')
+  const btnPrune = el('button', 'bvx-btn2', '立刻清一次')
 
   const refetchStatus = el('div', 'bvx-tag', '')
 
@@ -341,10 +341,12 @@
   )
   const pruneRow = el('div', 'bvx-row')
   pruneRow.style.marginTop = '8px'
-  const pruneLb = el('span', 'bvx-tag', '库内只留最近')
+  const pruneLb = el('span', 'bvx-tag', '自动只留最近')
   pruneLb.style.flex = '0 0 116px'; pruneLb.style.textAlign = 'right'
-  pruneRow.append(pruneLb, inPruneDays, el('span', 'bvx-tag', '天'), btnPrune)
-  const dataHint = el('div', 'bvx-tag', '清理：只删原文/字幕，分数和曲线留着。清旧数据（最下面）：按天数删整条视频记录，再删每 UP 每天超量部分。')
+  const pruneHint = el('span', 'bvx-tag', '0=不自动')
+  pruneHint.style.flex = 'none'
+  pruneRow.append(pruneLb, inPruneDays, el('span', 'bvx-tag', '天'), pruneHint, btnPrune)
+  const dataHint = el('div', 'bvx-tag', '清理：只删原文/字幕，分数和曲线留着。自动只留最近 N 天：每次跑完自动删更早的整条记录（0=不删），右边按钮是立刻执行一次。')
   dataHint.style.marginTop = '2px'
   secData.append(pruneRow, dataHint)
 
@@ -653,7 +655,7 @@
     inMaxPerDay.value = c.maxPerDay || 2
     inChartDays.value = c.chartDays || 60
     inRefetchDays.value = c.backfillDays || 90
-    inPruneDays.value = inPruneDays.value || 30
+    inPruneDays.value = c.trimWindowDays ?? 0
     inFillDays.value = inFillDays.value || c.backfillDays || 30
     inGain.value = c.gain ?? 1.5
     inSmooth.value = c.smoothDays ?? 1
@@ -878,13 +880,13 @@
 
   btnPrune.addEventListener('click', async () => {
     if (btnPrune.disabled) return
-    const okDel = await askConfirm('清旧数据？', '会按「库内只留最近 N 天」删掉整条视频记录（含分数），并删每个 UP 每天超量的部分，删掉就找不回来了。')
+    const okDel = await askConfirm('立刻清一次？', '会按「自动只留最近 N 天」删掉更早的整条视频记录（含分数与文本），再删每 UP 每天超量部分，删掉就找不回来了。')
     if (!okDel) return
     setBusy(true)
     if (!logOn) toggleLog()
     msg.textContent = '清理早于窗口的数据…'
     try {
-      const r = await api('/prune-old', { method: 'POST', body: JSON.stringify({ days: Number(inPruneDays.value) || 30 }) })
+      const r = await api('/prune-old', { method: 'POST', body: JSON.stringify({ days: Number(inPruneDays.value) || 30, saveWindow: true }) })
       if (r.state) { state = r.state; render() }
       msg.textContent = r.ok ? `删掉 ${r.removed} 条旧日期、${r.trimmed ?? 0} 条超量数据` : '清理失败'
     } catch (e) { msg.textContent = '清理失败：' + e.message } finally { setBusy(false) }
@@ -924,6 +926,7 @@
       chartDays: Number(inChartDays.value) || 60,
       backfillDays: Number(inRefetchDays.value) || 90,
       keepRawDays: Number(inKeepRaw.value) || 0,
+      trimWindowDays: Math.max(0, Number(inPruneDays.value) || 0),
       gain: Math.max(0.2, Math.min(5, Number(inGain.value) || 1.5)),
       smoothDays: Number(inSmooth.value) || 1,
       calibrateDays: Number(inCalDays.value) || 180,

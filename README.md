@@ -146,6 +146,7 @@ dsh plugin --profile web add link:/绝对路径/dsh-bili-vix
 | `marketContext` | true | 用沪深300当日涨跌幅+收盘位置校准情绪方向：方向含糊但热度高时，涨日算偏贪婪、跌日算偏恐慌；已明确（±25）的不动 |
 | `transcribeEnabled` | true | 没字幕时用 `bili video transcribe` 转写（不烧模型） |
 | `keepRawDays` / `autoCleanup` | 7 / true | 原文保留天数 / 每次跑完自动清理 |
+| `trimWindowDays` | 0 | 库里只留最近 N 天的整条记录，每次跑完自动执行；0 = 关闭 |
 | `autoPurgeDemo` | true | 有真实数据后自动清掉演示数据 |
 | `backfillDays` | 90 | 「重新采集」默认天数 |
 | `alpha` / `decay` | 0.5 / 1.2 | 播放量权重指数 / 晚发视频加权 |

@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.19'
+const VERSION = '0.7.20'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -1309,6 +1309,17 @@ async function loginStatus(waitSeconds = 0) {
 let REFRESHING = false
 let LAST = { at: null, ok: null, message: '还没跑过', videos: 0, days: 0 }
 
+/** 把库缩回最近 N 天：删更早的整条记录，再删每 UP 每天超量的部分 */
+export function trimWindow(store, days) {
+  const n = Number(days) || 0
+  if (n <= 0) return { removed: 0, trimmed: 0 }
+  const cutoff = new Date(Date.now() - n * 86400e3).toISOString().slice(0, 10)
+  const removed = store.pruneOlderThan(cutoff)
+  const trimmed = store.trimPerDay(store.getConfig().maxPerDay)
+  if (removed || trimmed) log(`自动清旧数据：早于 ${cutoff} 删 ${removed} 条，超量删 ${trimmed} 条`)
+  return { removed, trimmed, cutoff }
+}
+
 export async function refresh(store, { demo = false } = {}) {
   if (REFRESHING) return { ok: false, busy: true, ...LAST }
   REFRESHING = true
@@ -1332,6 +1343,7 @@ export async function refresh(store, { demo = false } = {}) {
       }
       stats = await collectStore(store)
     }
+    const trim = hasUps ? trimWindow(store, cfg.trimWindowDays) : { removed: 0, trimmed: 0 }
     log(`开始打分：${(store.pendingVideos() || []).length} 条待打分`)
     const scored = await scoreStore(store)
     const days = aggregateStore(store)
@@ -1344,6 +1356,8 @@ export async function refresh(store, { demo = false } = {}) {
       message: demo || !hasUps
         ? '演示数据'
         : `新增 ${stats.added} · 保留 ${stats.kept} · 丢弃 ${stats.removed}`
+          + (trim.removed ? ` · 删旧 ${trim.removed}` : '')
+          + (trim.trimmed ? ` · 删超量 ${trim.trimmed}` : '')
           + (cleaned.removed ? ` · 清理 ${cleaned.removed}` : '')
         + (stats.transcribed ? ` · 转写 ${stats.transcribed}` : ''),
       videos: counts.videos,
@@ -1594,6 +1608,7 @@ function stateOf(store) {
       gain: cfg.gain,
       smoothDays: cfg.smoothDays,
       model: cfg.model,
+      trimWindowDays: cfg.trimWindowDays,
       marketContext: cfg.marketContext,
       useModel: cfg.useModel,
       modelProvider: cfg.modelProvider,
@@ -1789,13 +1804,12 @@ export function mountRoutes(ctx) {
 
           if (req.method === 'POST' && p === '/prune-old') {
             const body = await readBody(req)
-            const n = Math.max(1, Number(body.days || store.getConfig().backfillDays || 30))
-            const cutoff = new Date(Date.now() - n * 86400e3).toISOString().slice(0, 10)
-            const removed = store.pruneOlderThan(cutoff)
-            const trimmed = store.trimPerDay(store.getConfig().maxPerDay)
+            const n = Math.max(1, Number(body.days || store.getConfig().trimWindowDays || store.getConfig().backfillDays || 30))
+            const r = trimWindow(store, n)
             const days = aggregateStore(store)
-            log(`清理旧数据：早于 ${cutoff} 删 ${removed} 条，超量删 ${trimmed} 条，剩 ${store.counts().videos} 条`)
-            return send(res, 200, { ok: true, removed, trimmed, cutoff, days, counts: store.counts(), state: stateOf(store) })
+            if (body.saveWindow) store.setConfig({ trimWindowDays: n })
+            log(`清理旧数据：早于 ${r.cutoff} 删 ${r.removed} 条，超量删 ${r.trimmed} 条，剩 ${store.counts().videos} 条`)
+            return send(res, 200, { ok: true, ...r, days, counts: store.counts(), state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/purge-demo') {
