@@ -960,7 +960,12 @@
   }
 
   async function saveForm() {
-    const r = await api('/config', { method: 'POST', body: JSON.stringify(formPatch()) })
+    const patch = formPatch()
+    // 采集窗口比保留窗口大 = 抓回来马上又删，白跑
+    if (patch.trimWindowDays > 0 && patch.backfillDays > patch.trimWindowDays) {
+      msg.textContent = `提醒：采集 ${patch.backfillDays} 天 > 保留 ${patch.trimWindowDays} 天，多抓的会立刻被删`
+    }
+    const r = await api('/config', { method: 'POST', body: JSON.stringify(patch) })
     if (r.ok) { state = await api('/state'); dirty = false }
     return r
   }
