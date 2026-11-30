@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.16'
+const VERSION = '0.7.17'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -820,6 +820,9 @@ export function aggregateStore(store) {
   // 1. 按交易日聚合，并且**每个 UP 每个交易日最多 maxPerDay 条**（取最新）
   const byDay = new Map()
   for (const r of rows) {
+    // 删掉的 UP 留在库里的历史视频不参与聚合（演示数据不受此限，它本来就没在监听列表里）
+    const midStr = String(r.mid)
+    if (upSet.size && !upSet.has(midStr) && !midStr.startsWith('demo')) continue
     const raw = r.day || String(r.pubdate || '').slice(0, 10)
     const day = nextTradingDay(raw, cal)
     if (!day) continue
@@ -1088,7 +1091,7 @@ async function collectUp(store, up, cfg, stats, opts = {}) {
 
 export async function collectStore(store, opts = {}) {
   const cfg = store.getConfig()
-  const ups = (cfg.ups || []).filter((u) => u && (u.uid || u.mid))
+  const ups = (opts.onlyUps || cfg.ups || []).filter((u) => u && (u.uid || u.mid))
   const stats = { added: 0, removed: 0, kept: 0, errors: [] }
   let done = 0
   for (const up of ups) {
@@ -1409,6 +1412,50 @@ export async function backfill(store, days = null) {
 }
 
 /** 策略变了：重抓一遍（含老视频的文本）+ 全量重打分 + 重合成 */
+/** 只给「库里还没有数据」的新 UP 补最近 N 天：不动老 UP，也不重打全部分数 */
+export async function backfillNewUps(store, { days = 30 } = {}) {
+  const cfg = store.getConfig()
+  const ups = (cfg.ups || []).filter((u) => u && (u.uid || u.mid))
+  if (!ups.length) return { ok: false, error: '先加至少一个 UP' }
+  const known = new Set(
+    (store.mode === 'sqlite'
+      ? store.db.prepare('SELECT DISTINCT mid FROM videos').all()
+      : Object.values(store.data.videos || {})).map((r) => String(r.mid))
+  )
+  const fresh = ups.filter((u) => !known.has(String(u.uid || u.mid)))
+  if (!fresh.length) {
+    log('补新 UP：库里都有数据了，直接重绘')
+    const n0 = aggregateStore(store)
+    return { ok: true, added: 0, freshUps: [], scored: 0, days: n0 }
+  }
+  const since = new Date(Date.now() - Math.max(1, Number(days) || 30) * 86400e3).toISOString().slice(0, 10)
+  log(`补新 UP：${fresh.length} 个，回溯 ${days} 天（${fresh.map((u) => u.name || u.uid).join('、')}）`)
+  BACKFILL = { running: true, at: new Date().toISOString(), done: 0, total: fresh.length, message: `补新 UP ${days} 天…`, days }
+  const stats = await collectStore(store, {
+    sinceDay: since,
+    forceText: false,
+    onlyUps: fresh,
+    onProgress: (p) => {
+      BACKFILL.done = p.done
+      BACKFILL.message = `补新 UP ${p.done}/${p.total}：${p.up}（新增 ${p.stats.added}）`
+      log(BACKFILL.message)
+    },
+  })
+  BACKFILL.running = false
+  const scored = await scoreStore(store)
+  const nDays = aggregateStore(store)
+  LAST = {
+    at: new Date().toISOString(),
+    ok: true,
+    message: `补新 UP：新增 ${stats.added} · 打分 ${scored.scored}`,
+    videos: store.counts().videos,
+    days: nDays,
+    scored: scored.scored,
+    modelHits: scored.modelHits || 0,
+  }
+  return { ok: true, added: stats.added, freshUps: fresh.map((u) => u.name || u.uid), scored: scored.scored, days: nDays, state: stateOf(store) }
+}
+
 export async function refetchAll(store, { days = 7 } = {}) {
   const cfg = store.getConfig()
   const ups = (cfg.ups || []).filter((u) => u && (u.uid || u.mid))
@@ -1774,6 +1821,13 @@ export function mountRoutes(ctx) {
               logErr('热重载失败：' + (err?.message ?? err))
               return send(res, 500, { ok: false, error: String(err?.message ?? err) })
             }
+          }
+
+          if (req.method === 'POST' && p === '/backfill-new') {
+            const body = await readBody(req)
+            const days = Number(body.days || store.getConfig().backfillDays || 30)
+            const r = await backfillNewUps(store, { days })
+            return send(res, 200, { ok: !!r.ok, ...r, error: r.error })
           }
 
           if (req.method === 'POST' && p === '/refetch') {

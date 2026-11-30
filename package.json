@@ -1,6 +1,6 @@
 {
   "name": "dsh-bili-vix",
-  "version": "0.7.16",
+  "version": "0.7.17",
   "description": "DSH 插件：把 B 站财经 UP 的每日视频合成情绪恐贪指数（bili-vix）。可折叠小窗曲线、SQLite 本地库、扫码登录与一键装 CLI、UP 模糊搜索、区间自动标定、定时刷新可配",
   "keywords": [
     "dsh",
