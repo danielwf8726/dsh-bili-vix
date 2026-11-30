@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.17'
+const VERSION = '0.7.18'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -1413,7 +1413,7 @@ export async function backfill(store, days = null) {
 
 /** 策略变了：重抓一遍（含老视频的文本）+ 全量重打分 + 重合成 */
 /** 只给「库里还没有数据」的新 UP 补最近 N 天：不动老 UP，也不重打全部分数 */
-export async function backfillNewUps(store, { days = 30 } = {}) {
+export async function backfillNewUps(store, { days = 30, uid = '' } = {}) {
   const cfg = store.getConfig()
   const ups = (cfg.ups || []).filter((u) => u && (u.uid || u.mid))
   if (!ups.length) return { ok: false, error: '先加至少一个 UP' }
@@ -1422,7 +1422,10 @@ export async function backfillNewUps(store, { days = 30 } = {}) {
       ? store.db.prepare('SELECT DISTINCT mid FROM videos').all()
       : Object.values(store.data.videos || {})).map((r) => String(r.mid))
   )
-  const fresh = ups.filter((u) => !known.has(String(u.uid || u.mid)))
+  // 指定 uid = 强制补这一个（不管它库里有没有数据）；否则只挑库里完全没数据的新 UP
+  const fresh = uid
+    ? ups.filter((u) => String(u.uid || u.mid) === String(uid))
+    : ups.filter((u) => !known.has(String(u.uid || u.mid)))
   if (!fresh.length) {
     log('补新 UP：库里都有数据了，直接重绘')
     const n0 = aggregateStore(store)
@@ -1826,7 +1829,7 @@ export function mountRoutes(ctx) {
           if (req.method === 'POST' && p === '/backfill-new') {
             const body = await readBody(req)
             const days = Number(body.days || store.getConfig().backfillDays || 30)
-            const r = await backfillNewUps(store, { days })
+            const r = await backfillNewUps(store, { days, uid: body.uid ? String(body.uid) : '' })
             return send(res, 200, { ok: !!r.ok, ...r, error: r.error })
           }
 

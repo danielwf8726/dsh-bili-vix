@@ -7,7 +7,7 @@
 (function () {
   const API = '/api/bili-vix'
   // 面板是从磁盘实时读的，服务端要重启才会换；版本对不上就提示重启，别再让按钮 404
-  const PANEL_MIN_SERVER = '0.7.17'
+  const PANEL_MIN_SERVER = '0.7.18'
   const verNum = (v) => String(v).split('.').map((x) => Number(x) || 0)
   const verLess = (a, b) => {
     const x = verNum(a); const y = verNum(b)
@@ -321,6 +321,7 @@
   const inKeepRaw = el('input'); inKeepRaw.type = 'number'; inKeepRaw.min = '0'
   const inRefetchDays = el('input'); inRefetchDays.type = 'number'; inRefetchDays.min = '1'
   const inPruneDays = el('input'); inPruneDays.type = 'number'; inPruneDays.min = '1'
+  const inFillDays = el('input'); inFillDays.type = 'number'; inFillDays.min = '1'
   const inSmooth = el('input'); inSmooth.type = 'number'; inSmooth.min = '1'; inSmooth.max = '10'
 
   const btnRedraw = el('button', 'bvx-btn2', '重绘')
@@ -338,12 +339,16 @@
     labeledRow('平滑', inSmooth, null, '日'),
     labeledRow('原始文本保留', inKeepRaw, btnClean, '天'),
     labeledRow('重抓最近', inRefetchDays, null, '天'),
-    labeledRow('库内只留最近', inPruneDays, btnPrune, '天'),
-    labeledRow('只给新 UP 补最近', inPruneDays, btnFillNew, '天'),
+    labeledRow('只给新 UP 补最近', inFillDays, btnFillNew, '天'),
   )
-  const dataHint = el('div', 'bvx-tag', '清理：只删原文/字幕，分数和曲线留着。清旧数据：按上面的天数删整条记录，再把每 UP 每天超量的删掉。')
+  const pruneRow = el('div', 'bvx-row')
+  pruneRow.style.marginTop = '8px'
+  const pruneLb = el('span', 'bvx-tag', '库内只留最近')
+  pruneLb.style.flex = '0 0 116px'; pruneLb.style.textAlign = 'right'
+  pruneRow.append(pruneLb, inPruneDays, el('span', 'bvx-tag', '天'), btnPrune)
+  const dataHint = el('div', 'bvx-tag', '清理：只删原文/字幕，分数和曲线留着。清旧数据（最下面）：按天数删整条视频记录，再删每 UP 每天超量部分。')
   dataHint.style.marginTop = '2px'
-  secData.append(dataHint)
+  secData.append(pruneRow, dataHint)
 
   const saveRow = el('div')
   saveRow.style.marginTop = '8px'
@@ -589,9 +594,27 @@
       w.style.flex = 'none'
       w.title = '权重'
       w.addEventListener('change', () => { draftUps[i].weight = Number(w.value) || 1 })
+      const fill = el('button', 'bvx-btn2', '补')
+      fill.title = '只补这个 UP 的最近 N 天'
+      fill.addEventListener('click', async () => {
+        if (fill.disabled) return
+        const uid = String(u.uid || u.mid || '')
+        if (!uid) return
+        const ok = await askConfirm(`补「${u.name || uid}」的数据？`, `只抓这个 UP 最近 ${Number(inFillDays.value) || 30} 天的视频，别的不动；抓完只给新视频打分再重绘。`)
+        if (!ok) return
+        setBusy(true)
+        if (!logOn) toggleLog()
+        msg.textContent = '补数据…'
+        try {
+          await saveForm()
+          const r = await api('/backfill-new', { method: 'POST', body: JSON.stringify({ days: Number(inFillDays.value) || 30, uid }) })
+          if (r.state) { state = r.state; render() }
+          msg.textContent = r.ok ? `补 ${u.name || uid}：新增 ${r.added ?? 0}，打分 ${r.scored ?? 0}` : '补失败'
+        } catch (e) { msg.textContent = '补失败：' + e.message } finally { setBusy(false) }
+      })
       const del = el('button', 'bvx-btn2', '删除')
       del.addEventListener('click', () => { draftUps.splice(i, 1); renderUps() })
-      row.append(w, del)
+      row.append(w, fill, del)
       upList.append(row)
     })
   }
@@ -633,6 +656,7 @@
     inChartDays.value = c.chartDays || 60
     inRefetchDays.value = c.backfillDays || 90
     inPruneDays.value = inPruneDays.value || 30
+    inFillDays.value = inFillDays.value || c.backfillDays || 30
     inGain.value = c.gain ?? 1.5
     inSmooth.value = c.smoothDays ?? 1
     inKeepRaw.value = c.keepRawDays ?? 7
@@ -856,6 +880,8 @@
 
   btnPrune.addEventListener('click', async () => {
     if (btnPrune.disabled) return
+    const okDel = await askConfirm('清旧数据？', '会按「库内只留最近 N 天」删掉整条视频记录（含分数），并删每个 UP 每天超量的部分，删掉就找不回来了。')
+    if (!okDel) return
     setBusy(true)
     if (!logOn) toggleLog()
     msg.textContent = '清理早于窗口的数据…'
@@ -883,7 +909,7 @@
     msg.textContent = '补新 UP…'
     try {
       await saveForm()
-      const r = await api('/backfill-new', { method: 'POST', body: JSON.stringify({ days: Number(inPruneDays.value) || 30 }) })
+      const r = await api('/backfill-new', { method: 'POST', body: JSON.stringify({ days: Number(inFillDays.value) || 30 }) })
       if (r.state) { state = r.state; render() }
       msg.textContent = r.ok
         ? (r.freshUps?.length ? `补了 ${r.freshUps.join('、')}：新增 ${r.added}，打分 ${r.scored}` : '没有新 UP，已重绘')

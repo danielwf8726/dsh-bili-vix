@@ -77,7 +77,7 @@ dsh plugin --profile web add link:/绝对路径/dsh-bili-vix
 |---|---|---|
 | 1 | 点「装 CLI」 | 已装会直接提示，不会动你的工具链；没装则依次试 `uv tool install bili-agent` → `pipx install bili-agent` → `pip install --user bili-agent` |
 | 2 | 点「扫码登录」 | 调 `bili auth login` 出二维码，显示在面板里；后台每 6 秒查一次状态 |
-| 3 | 加 UP | 搜索框输入昵称（走 `bili search user`，**不走模型**），点「加入」；也可直接填 UID 用 `＋`。加完点**补新UP**只抓新 UP 最近 N 天，老 UP 不重打 |
+| 3 | 加 UP | 搜索框输入昵称（走 `bili search user`，**不走模型**），点「加入」；也可直接填 UID 用 `＋`。加完可以只给这个 UP 补：UP 行里的**补**按钮，或数据区「只给新 UP 补最近 N 天」+ 补新UP，老 UP 不重打 |
 | 4 | 保存 | 图标 ⚙ → 设置 → 底部「保存」 |
 | 5 | 点「重新采集」 | 填最近 N 天（默认 90），翻页抓历史投稿 → 打分 → 合成，曲线立刻有数据 |
 

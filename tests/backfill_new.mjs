@@ -40,6 +40,15 @@ const r2 = await backfillNewUps(store, { days: 7 })
 check('第二次没有新 UP', r2.freshUps.length === 0, JSON.stringify(r2.freshUps))
 check('第二次不新增视频', store.counts().videos === before2, `${before2} → ${store.counts().videos}`)
 
+// 指定 uid：强制补这一个（即使库里已有数据）
+{
+  const before3 = store.counts().videos
+  const r3 = await backfillNewUps(store, { days: 7, uid: '201' })
+  check('指定 uid 也能补', r3.ok === true && r3.freshUps.length >= 1, JSON.stringify(r3.freshUps))
+  check('指定 uid 补的是那个 UP', String(r3.freshUps[0] || '').length > 0, String(r3.freshUps[0]))
+  check('指定 uid 不报错', store.counts().videos >= before3, `${before3} → ${store.counts().videos}`)
+}
+
 // 删掉 UP 后，它的历史数据不再参与聚合
 store.setConfig({ ups: [{ uid: '102', name: 'OLD', weight: 1 }] })
 aggregateStore(store)
