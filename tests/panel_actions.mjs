@@ -62,7 +62,7 @@ const walk = (n) => { all.push(n); (n.children || []).forEach(walk) }
 document.body.children.forEach(walk)
 const byText = (t) => all.filter((n) => (n.tagName === 'button' || n.tagName === 'BUTTON') && n.textContent.trim() === t)
 
-for (const [label, path] of [['重打分', '/rescore'], ['重绘', '/redraw'], ['重新采集', '/refetch'], ['补新UP', '/backfill-new'], ['保存', '/config']]) {
+for (const [label, path] of [['重打分', '/rescore'], ['重绘', '/redraw'], ['重新采集', '/refetch'], ['保存', '/config']]) {
   const btns = byText(label)
   check(`找到「${label}」按钮`, btns.length === 1, String(btns.length))
   if (!btns.length) continue

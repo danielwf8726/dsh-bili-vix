@@ -7,7 +7,7 @@
 (function () {
   const API = '/api/bili-vix'
   // 面板是从磁盘实时读的，服务端要重启才会换；版本对不上就提示重启，别再让按钮 404
-  const PANEL_MIN_SERVER = '0.7.18'
+  const PANEL_MIN_SERVER = '0.7.19'
   const verNum = (v) => String(v).split('.').map((x) => Number(x) || 0)
   const verLess = (a, b) => {
     const x = verNum(a); const y = verNum(b)
@@ -328,7 +328,6 @@
   const btnRefetch = el('button', 'bvx-btn2', '重新采集')
   const btnClean = el('button', 'bvx-btn2', '清理')
   const btnPrune = el('button', 'bvx-btn2', '清旧数据')
-  const btnFillNew = el('button', 'bvx-btn2', '补新UP')
 
   const refetchStatus = el('div', 'bvx-tag', '')
 
@@ -339,7 +338,6 @@
     labeledRow('平滑', inSmooth, null, '日'),
     labeledRow('原始文本保留', inKeepRaw, btnClean, '天'),
     labeledRow('重抓最近', inRefetchDays, null, '天'),
-    labeledRow('只给新 UP 补最近', inFillDays, btnFillNew, '天'),
   )
   const pruneRow = el('div', 'bvx-row')
   pruneRow.style.marginTop = '8px'
@@ -900,23 +898,6 @@
     } catch (e) { msg.textContent = '清理失败：' + e.message }
   })
 
-  btnFillNew.addEventListener('click', async () => {
-    if (btnFillNew.disabled) return
-    const ok = await askConfirm('只给新 UP 补数据？', '只抓「库里还没有数据」的 UP 最近 N 天，其余不动，然后只给新视频打分并重绘。删掉的 UP 会自动退出计算。')
-    if (!ok) return
-    setBusy(true)
-    if (!logOn) toggleLog()
-    msg.textContent = '补新 UP…'
-    try {
-      await saveForm()
-      const r = await api('/backfill-new', { method: 'POST', body: JSON.stringify({ days: Number(inFillDays.value) || 30 }) })
-      if (r.state) { state = r.state; render() }
-      msg.textContent = r.ok
-        ? (r.freshUps?.length ? `补了 ${r.freshUps.join('、')}：新增 ${r.added}，打分 ${r.scored}` : '没有新 UP，已重绘')
-        : '补新 UP 失败'
-    } catch (e) { msg.textContent = '补新 UP 失败：' + e.message } finally { setBusy(false) }
-  })
-
   btnRedraw.addEventListener('click', async () => {
     if (btnRedraw.disabled) return
     setBusy(true)
@@ -956,7 +937,7 @@
   }
 
   function setBusy(busy) {
-    for (const b of [btnSave, btnRescore, btnRedraw, btnRefetch, btnRefresh, btnClean, btnPrune, btnFillNew, btnReload]) {
+    for (const b of [btnSave, btnRescore, btnRedraw, btnRefetch, btnRefresh, btnClean, btnPrune, btnReload]) {
       if (b) b.disabled = !!busy
     }
   }
