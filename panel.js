@@ -337,16 +337,16 @@
     labeledRow('灵敏度 0.2–5', inGain, null, '倍'),
     labeledRow('平滑', inSmooth, null, '日'),
     labeledRow('原始文本保留', inKeepRaw, btnClean, '天'),
-    labeledRow('重抓最近', inRefetchDays, null, '天'),
+    labeledRow('采集窗口', inRefetchDays, null, '天'),
   )
   const pruneRow = el('div', 'bvx-row')
   pruneRow.style.marginTop = '8px'
-  const pruneLb = el('span', 'bvx-tag', '自动只留最近')
+  const pruneLb = el('span', 'bvx-tag', '保留窗口')
   pruneLb.style.flex = '0 0 116px'; pruneLb.style.textAlign = 'right'
-  const pruneHint = el('span', 'bvx-tag', '0=不自动')
+  const pruneHint = el('span', 'bvx-tag', '0=不删')
   pruneHint.style.flex = 'none'
   pruneRow.append(pruneLb, inPruneDays, el('span', 'bvx-tag', '天'), pruneHint, btnPrune)
-  const dataHint = el('div', 'bvx-tag', '清理：只删原文/字幕，分数和曲线留着。自动只留最近 N 天：每次跑完自动删更早的整条记录（0=不删），右边按钮是立刻执行一次。')
+  const dataHint = el('div', 'bvx-tag', '清理：只删原文/字幕，分数和曲线留着；采集窗口＝往回抓几天；保留窗口＝库里留几天（多出来的跑完后自动删，0=不删）。一般两个填一样的数。')
   dataHint.style.marginTop = '2px'
   secData.append(pruneRow, dataHint)
 
