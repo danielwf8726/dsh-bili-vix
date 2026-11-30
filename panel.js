@@ -7,7 +7,7 @@
 (function () {
   const API = '/api/bili-vix'
   // 面板是从磁盘实时读的，服务端要重启才会换；版本对不上就提示重启，别再让按钮 404
-  const PANEL_MIN_SERVER = '0.7.20'
+  const PANEL_MIN_SERVER = '0.7.21'
   const verNum = (v) => String(v).split('.').map((x) => Number(x) || 0)
   const verLess = (a, b) => {
     const x = verNum(a); const y = verNum(b)
@@ -320,14 +320,13 @@
   const inGain = el('input'); inGain.type = 'number'; inGain.step = '0.1'; inGain.min = '0.2'; inGain.max = '5'
   const inKeepRaw = el('input'); inKeepRaw.type = 'number'; inKeepRaw.min = '0'
   const inRefetchDays = el('input'); inRefetchDays.type = 'number'; inRefetchDays.min = '1'
-  const inPruneDays = el('input'); inPruneDays.type = 'number'; inPruneDays.min = '1'
   const inFillDays = el('input'); inFillDays.type = 'number'; inFillDays.min = '1'
   const inSmooth = el('input'); inSmooth.type = 'number'; inSmooth.min = '1'; inSmooth.max = '10'
 
   const btnRedraw = el('button', 'bvx-btn2', '重绘')
   const btnRefetch = el('button', 'bvx-btn2', '重新采集')
   const btnClean = el('button', 'bvx-btn2', '清理')
-  const btnPrune = el('button', 'bvx-btn2', '立刻清一次')
+  const btnPrune = el('button', 'bvx-btn2', '清一次')
 
   const refetchStatus = el('div', 'bvx-tag', '')
 
@@ -337,18 +336,11 @@
     labeledRow('灵敏度 0.2–5', inGain, null, '倍'),
     labeledRow('平滑', inSmooth, null, '日'),
     labeledRow('原始文本保留', inKeepRaw, btnClean, '天'),
-    labeledRow('采集窗口', inRefetchDays, null, '天'),
+    labeledRow('采集窗口', inRefetchDays, btnPrune, '天'),
   )
-  const pruneRow = el('div', 'bvx-row')
-  pruneRow.style.marginTop = '8px'
-  const pruneLb = el('span', 'bvx-tag', '保留窗口')
-  pruneLb.style.flex = '0 0 116px'; pruneLb.style.textAlign = 'right'
-  const pruneHint = el('span', 'bvx-tag', '0=不删')
-  pruneHint.style.flex = 'none'
-  pruneRow.append(pruneLb, inPruneDays, el('span', 'bvx-tag', '天'), pruneHint, btnPrune)
-  const dataHint = el('div', 'bvx-tag', '清理：只删原文/字幕，分数和曲线留着；采集窗口＝往回抓几天；保留窗口＝库里留几天（多出来的跑完后自动删，0=不删）。一般两个填一样的数。')
+  const dataHint = el('div', 'bvx-tag', '清理：只删原文/字幕，分数和曲线留着；采集窗口＝只关注过去 N 天：往回抓 N 天，更早的记录跑完后自动删掉（保留窗口跟着它走）。')
   dataHint.style.marginTop = '2px'
-  secData.append(pruneRow, dataHint)
+  secData.append(dataHint)
 
   const saveRow = el('div')
   saveRow.style.marginTop = '8px'
@@ -655,7 +647,6 @@
     inMaxPerDay.value = c.maxPerDay || 2
     inChartDays.value = c.chartDays || 60
     inRefetchDays.value = c.backfillDays || 90
-    inPruneDays.value = c.trimWindowDays ?? 0
     inFillDays.value = inFillDays.value || c.backfillDays || 30
     inGain.value = c.gain ?? 1.5
     inSmooth.value = c.smoothDays ?? 1
@@ -880,13 +871,13 @@
 
   btnPrune.addEventListener('click', async () => {
     if (btnPrune.disabled) return
-    const okDel = await askConfirm('立刻清一次？', '会按「自动只留最近 N 天」删掉更早的整条视频记录（含分数与文本），再删每 UP 每天超量部分，删掉就找不回来了。')
+    const okDel = await askConfirm('清一次？', '会按「采集窗口 N 天」删掉更早的整条记录（含分数与文本），再删每 UP 每天超量部分，删掉就找不回来了。')
     if (!okDel) return
     setBusy(true)
     if (!logOn) toggleLog()
     msg.textContent = '清理早于窗口的数据…'
     try {
-      const r = await api('/prune-old', { method: 'POST', body: JSON.stringify({ days: Number(inPruneDays.value) || 30, saveWindow: true }) })
+      const r = await api('/prune-old', { method: 'POST', body: JSON.stringify({ days: Number(inRefetchDays.value) || 30, saveWindow: true }) })
       if (r.state) { state = r.state; render() }
       msg.textContent = r.ok ? `删掉 ${r.removed} 条旧日期、${r.trimmed ?? 0} 条超量数据` : '清理失败'
     } catch (e) { msg.textContent = '清理失败：' + e.message } finally { setBusy(false) }
@@ -926,7 +917,6 @@
       chartDays: Number(inChartDays.value) || 60,
       backfillDays: Number(inRefetchDays.value) || 90,
       keepRawDays: Number(inKeepRaw.value) || 0,
-      trimWindowDays: Math.max(0, Number(inPruneDays.value) || 0),
       gain: Math.max(0.2, Math.min(5, Number(inGain.value) || 1.5)),
       smoothDays: Number(inSmooth.value) || 1,
       calibrateDays: Number(inCalDays.value) || 180,

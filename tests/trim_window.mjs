@@ -23,7 +23,7 @@ for (const [bvid, daysAgo] of [['BVold', 40], ['BVmid', 10], ['BVnew', 1]]) {
   store.upsertVideo({ bvid, mid: '102', uname: 'U', title: 't', pubdate: iso(daysAgo), view: 1000, like_n: 1, coin: 1, fav: 1, reply: 1, danmaku: 1 })
   store.upsertText({ bvid, subtitle: '涨', comments: [], danmaku: [] })
 }
-store.setConfig({ ups: [{ uid: '102', name: 'U', weight: 1 }], trimWindowDays: 0 })
+store.setConfig({ ups: [{ uid: '102', name: 'U', weight: 1 }], backfillDays: 0 })
 
 check('窗口=0 时不动', trimWindow(store, 0).removed === 0)
 check('窗口=0 数据都在', store.counts().videos === 3, String(store.counts().videos))
@@ -33,7 +33,7 @@ check('删掉 20 天以前的', r.removed === 1, JSON.stringify(r))
 check('近期数据保留', store.counts().videos === 2, String(store.counts().videos))
 
 // 跑一次任务：配置了窗口就自动清
-store.setConfig({ trimWindowDays: 5, maxPerDay: 5 })
+store.setConfig({ backfillDays: 5, maxPerDay: 5 })
 const out = await refresh(store)
 check('刷新成功', out.ok === true, JSON.stringify(out.message))
 const has = (id) => store.mode === 'sqlite'

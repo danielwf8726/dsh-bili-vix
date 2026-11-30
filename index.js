@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.20'
+const VERSION = '0.7.21'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -1343,7 +1343,8 @@ export async function refresh(store, { demo = false } = {}) {
       }
       stats = await collectStore(store)
     }
-    const trim = hasUps ? trimWindow(store, cfg.trimWindowDays) : { removed: 0, trimmed: 0 }
+    // 采集窗口 = 关注窗口：往回抓几天，就只留几天
+    const trim = hasUps ? trimWindow(store, cfg.backfillDays) : { removed: 0, trimmed: 0 }
     log(`开始打分：${(store.pendingVideos() || []).length} 条待打分`)
     const scored = await scoreStore(store)
     const days = aggregateStore(store)
@@ -1608,7 +1609,6 @@ function stateOf(store) {
       gain: cfg.gain,
       smoothDays: cfg.smoothDays,
       model: cfg.model,
-      trimWindowDays: cfg.trimWindowDays,
       marketContext: cfg.marketContext,
       useModel: cfg.useModel,
       modelProvider: cfg.modelProvider,
@@ -1804,10 +1804,10 @@ export function mountRoutes(ctx) {
 
           if (req.method === 'POST' && p === '/prune-old') {
             const body = await readBody(req)
-            const n = Math.max(1, Number(body.days || store.getConfig().trimWindowDays || store.getConfig().backfillDays || 30))
+            const n = Math.max(1, Number(body.days || store.getConfig().backfillDays || 30))
             const r = trimWindow(store, n)
             const days = aggregateStore(store)
-            if (body.saveWindow) store.setConfig({ trimWindowDays: n })
+            if (body.saveWindow) store.setConfig({ backfillDays: n })
             log(`清理旧数据：早于 ${r.cutoff} 删 ${r.removed} 条，超量删 ${r.trimmed} 条，剩 ${store.counts().videos} 条`)
             return send(res, 200, { ok: true, ...r, days, counts: store.counts(), state: stateOf(store) })
           }
