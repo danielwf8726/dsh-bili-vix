@@ -20,71 +20,89 @@
   const KEY = 'bili-vix:collapsed'
   if (document.getElementById('bili-vix-panel')) return
 
+  // 主题令牌：优先吃 DSH 宿主的 --dsw-alias-* CSS 变量，硬编码色仅作 fallback
+  const T = {
+    bg:      'var(--dsw-alias-bg-layer-1, rgba(15,20,32,.97))',
+    bg2:     'var(--dsw-alias-bg-layer-2, #0b1220)',
+    bg3:     'var(--dsw-alias-bg-module-platform, #0d1524)',
+    dlg:     'var(--dsw-alias-bg-layer-2, #111a2b)',
+    fg:      'var(--dsw-alias-label-primary, #e8eefc)',
+    fg2:     'var(--dsw-alias-label-secondary, #8fa2c4)',
+    fg3:     'var(--dsw-alias-label-tertiary, #6f7f9c)',
+    border:  'var(--dsw-alias-border-l2, #24304a)',
+    border2: 'var(--dsw-alias-border-l1, #1d273c)',
+    hover:   'var(--dsw-alias-interactive-bg-hover, #1d273c)',
+    btn:     'var(--dsw-alias-card-fill, #1d273c)',
+    primary: 'var(--dsw-alias-state-business-primary, #2b6cf6)',
+    err:     'var(--dsw-alias-state-error-primary, #ff8b7a)',
+    info:    'var(--dsw-alias-link, #9fd0ff)',
+    line:    'var(--dsw-alias-border-l3, #2a3550)',
+  }
   const css = `
   #bili-vix-panel{position:fixed;left:16px;bottom:16px;width:510px;z-index:9998;
-    background:rgba(15,20,32,.97);color:#e8eefc;border:1px solid #24304a;border-radius:14px;
+    background:${T.bg};color:${T.fg};border:1px solid ${T.border};border-radius:14px;
     box-shadow:0 10px 34px rgba(0,0,0,.45);font:13px/1.5 -apple-system,"PingFang SC",sans-serif;
     backdrop-filter:blur(10px);overflow:hidden;user-select:none}
   #bili-vix-panel.bvx-collapsed{width:294px}
   #bili-vix-panel .bvx-h{display:flex;align-items:center;gap:6px;padding:8px 10px;cursor:move}
-  #bili-vix-panel .bvx-t{font-size:12px;color:#8fa2c4}
+  #bili-vix-panel .bvx-t{font-size:12px;color:${T.fg2}}
   #bili-vix-panel .bvx-v{font-weight:700;font-size:16px;min-width:42px;text-align:right}
   #bili-vix-panel .bvx-b{font-size:11px;padding:1px 7px;border-radius:9px;border:1px solid currentColor}
   #bili-vix-panel .bvx-sp{flex:1}
-  #bili-vix-panel .bvx-btn{border:0;background:transparent;color:#8fa2c4;cursor:pointer;font-size:13px;
+  #bili-vix-panel .bvx-btn{border:0;background:transparent;color:${T.fg2};cursor:pointer;font-size:13px;
     padding:2px 4px;border-radius:6px}
-  #bili-vix-panel .bvx-btn:hover{background:#1d273c;color:#e8eefc}
+  #bili-vix-panel .bvx-btn:hover{background:${T.hover};color:${T.fg}}
   #bili-vix-panel .bvx-body{padding:0 10px 10px;max-height:80vh;overflow:auto}
   #bili-vix-panel.bvx-collapsed .bvx-body{display:none}
   #bili-vix-panel svg{display:block;width:100%;height:168px}
-  #bili-vix-panel .bvx-f{display:flex;justify-content:space-between;font-size:11px;color:#6f7f9c;margin-top:4px}
-  #bili-vix-panel .bvx-sec{border-top:1px solid #1d273c;margin-top:8px;padding-top:8px}
-  #bili-vix-panel .bvx-h2{font-size:11px;color:#7f90ae;letter-spacing:.4px;margin:2px 0 6px}
+  #bili-vix-panel .bvx-f{display:flex;justify-content:space-between;font-size:11px;color:${T.fg3};margin-top:4px}
+  #bili-vix-panel .bvx-sec{border-top:1px solid ${T.border2};margin-top:8px;padding-top:8px}
+  #bili-vix-panel .bvx-h2{font-size:11px;color:${T.fg2};letter-spacing:.4px;margin:2px 0 6px}
   #bili-vix-panel input,#bili-vix-panel textarea,#bili-vix-panel select{
-    background:#0b1220;color:#dbe6fa;border:1px solid #24304a;border-radius:7px;
+    background:${T.bg2};color:${T.fg};border:1px solid ${T.border};border-radius:7px;
     padding:4px 6px;font-size:12px;width:100%;box-sizing:border-box}
   #bili-vix-panel textarea{height:56px;font:12px/1.4 ui-monospace,Menlo,monospace;resize:vertical}
-  #bili-vix-panel label{font-size:11px;color:#8fa2c4;display:block;margin:6px 0 3px}
+  #bili-vix-panel label{font-size:11px;color:${T.fg2};display:block;margin:6px 0 3px}
   #bili-vix-panel .bvx-row{display:flex;gap:6px;align-items:center}
   #bili-vix-panel .bvx-row>*{flex:1}
   #bili-vix-panel .bvx-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
   #bili-vix-panel .bvx-actions>*{flex:0 0 auto}
   #bili-vix-panel .bvx-btn2{border:0;border-radius:7px;padding:5px 8px;font-size:12px;cursor:pointer;
-    background:#1d273c;color:#cbd6ea;white-space:nowrap;flex:none}
-  #bili-vix-panel .bvx-btn2:hover{background:#26334c}
-  #bili-vix-panel .bvx-p{background:#2b6cf6;color:#fff}
+    background:${T.hover};color:${T.fg};white-space:nowrap;flex:none}
+  #bili-vix-panel .bvx-btn2:hover{background:${T.hover}}
+  #bili-vix-panel .bvx-p{background:${T.primary};color:var(--dsw-alias-label-primary-inverted, #fff)}
   #bili-vix-panel .bvx-btn2:disabled{opacity:.45;cursor:not-allowed}
   #bili-vix-panel .bvx-btn:disabled{opacity:.45;cursor:not-allowed}
-  #bili-vix-panel .bvx-msg{font-size:11px;color:#8fa2c4;margin-top:6px;min-height:14px}
+  #bili-vix-panel .bvx-msg{font-size:11px;color:${T.fg2};margin-top:6px;min-height:14px}
   #bili-vix-panel .bvx-up{display:flex;align-items:center;gap:6px;padding:3px 0;font-size:12px}
   #bili-vix-panel .bvx-up .n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   #bili-vix-panel .bvx-res{font-size:12px;padding:4px 0;display:flex;gap:6px;align-items:center}
   #bili-vix-panel .bvx-res .n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  #bili-vix-panel .bvx-resbox{max-height:168px;overflow:auto;border:1px solid #1d273c;
-    border-radius:8px;padding:4px 6px;margin-top:6px;background:#0d1524}
+  #bili-vix-panel .bvx-resbox{max-height:168px;overflow:auto;border:1px solid ${T.border2};
+    border-radius:8px;padding:4px 6px;margin-top:6px;background:${T.bg3}}
   #bili-vix-panel .bvx-resbox:empty{display:none}
-  #bili-vix-panel .bvx-reshead{position:sticky;top:-4px;background:#0d1524;padding:2px 0 4px;z-index:1}
+  #bili-vix-panel .bvx-reshead{position:sticky;top:-4px;background:${T.bg3};padding:2px 0 4px;z-index:1}
   #bvx-log{position:fixed;right:16px;bottom:16px;width:460px;height:280px;z-index:9999;
-    background:rgba(9,13,22,.97);border:1px solid #24304a;border-radius:12px;display:none;
+    background:${T.bg};border:1px solid ${T.border};border-radius:12px;display:none;
     flex-direction:column;box-shadow:0 10px 30px rgba(0,0,0,.5);font:12px/1.45 ui-monospace,Menlo,monospace}
   #bvx-log.on{display:flex}
-  #bvx-log .h{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid #1d273c;color:#8fa2c4;cursor:move}
+  #bvx-log .h{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid ${T.border2};color:${T.fg2};cursor:move}
   #bvx-log .h .sp{flex:1}
-  #bvx-log .h button{border:0;background:transparent;color:#8fa2c4;cursor:pointer;font-size:12px}
-  #bvx-log pre{flex:1;overflow:auto;margin:0;padding:8px 10px;color:#c3d2ea;white-space:pre-wrap;word-break:break-all}
-  #bvx-log .e{color:#ff8b7a}
-  #bvx-log .i{color:#9fd0ff}
+  #bvx-log .h button{border:0;background:transparent;color:${T.fg2};cursor:pointer;font-size:12px}
+  #bvx-log pre{flex:1;overflow:auto;margin:0;padding:8px 10px;color:${T.fg};white-space:pre-wrap;word-break:break-all}
+  #bvx-log .e{color:${T.err}}
+  #bvx-log .i{color:${T.info}}
   #bili-vix-panel .bvx-tip{position:absolute;pointer-events:none;display:none;z-index:2;
-    background:rgba(8,12,20,.96);border:1px solid #2a3550;border-radius:8px;padding:5px 8px;
-    font-size:11px;color:#dbe6fa;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.45)}
+    background:${T.bg};border:1px solid ${T.line};border-radius:8px;padding:5px 8px;
+    font-size:11px;color:${T.fg};white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.45)}
   #bili-vix-panel .bvx-qr{display:block;width:150px;height:150px;margin:6px auto;border-radius:8px}
-  #bili-vix-panel .bvx-tag{font-size:10px;color:#6f7f9c}
-  #bili-vix-panel .bvx-mask{position:absolute;inset:0;background:rgba(6,10,18,.72);z-index:5;
+  #bili-vix-panel .bvx-tag{font-size:10px;color:${T.fg3}}
+  #bili-vix-panel .bvx-mask{position:absolute;inset:0;background:color-mix(in srgb, var(--dsw-alias-bg-base, #060a12) 72%, transparent);z-index:5;
     display:flex;align-items:center;justify-content:center;border-radius:14px}
-  #bili-vix-panel .bvx-dlg{background:#111a2b;border:1px solid #2a3550;border-radius:12px;
+  #bili-vix-panel .bvx-dlg{background:${T.dlg};border:1px solid ${T.line};border-radius:12px;
     padding:14px 16px;max-width:88%;box-shadow:0 12px 34px rgba(0,0,0,.55)}
   #bili-vix-panel .bvx-dlg .t{font-size:13px;font-weight:600;margin-bottom:6px}
-  #bili-vix-panel .bvx-dlg .d{font-size:12px;color:#9fb0cc;line-height:1.6}
+  #bili-vix-panel .bvx-dlg .d{font-size:12px;color:${T.fg2};line-height:1.6}
   #bili-vix-panel .bvx-dlg .acts{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
   #bili-vix-panel .bvx-dlg .acts>*{flex:0 0 auto}
   `

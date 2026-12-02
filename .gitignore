@@ -7,3 +7,4 @@ store.json
 store.json.*
 *.log
 .DS_Store
+*.bak
