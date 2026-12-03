@@ -1,5 +1,7 @@
 # dsh-bili-vix
 
+![dsh-bili-vix](https://cdn.jsdelivr.net/gh/danielwf8726/dsh-bili-vix@main/banner.jpg)
+
 **把 B 站财经 UP 的每日视频，合成一条属于你自己的「情绪恐贪指数」。**
 
 装进 DSH，左下角出现一个（可拖动、可折叠）小窗，实时看曲线；监听哪些 UP、用哪个模型、
