@@ -28,6 +28,7 @@ const ctx = {
   },
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const fails = []
 const check = (n, c, e = '') => { console.log((c ? '  ok   ' : '  FAIL ') + n + (e ? '  ' + e : '')); if (!c) fails.push(n) }
 
@@ -36,10 +37,12 @@ mod.default.apply(ctx)
 const base = routes.size
 check('首次挂载有路由', base > 0, `${base} 条`)
 
-const call = async (p) => {
+const call = async (p, body) => {
   const handler = [...routes.values()].find((r) => r.kind === 'prefix')
   const out = { code: 0, body: '' }
-  const req = { method: 'POST', url: `/api/bili-vix${p}`, async *[Symbol.asyncIterator]() {} }
+  const payload = body ? JSON.stringify(body) : ''
+  async function* bodyIter() { if (payload) yield Buffer.from(payload) }
+  const req = { method: 'POST', url: `/api/bili-vix${p}`, async *[Symbol.asyncIterator]() { yield* bodyIter() } }
   const res = { writeHead(c) { out.code = c }, end(b) { out.body = String(b || '') } }
   await handler.handler(req, res)
   let parsed = {}
@@ -79,6 +82,40 @@ check('第三次重载后路由数仍不变', routes.size === base, `${base} →
 
 const delsBefore = order.slice(0, order.lastIndexOf('+') )
 check('每次重载都先注销再注册', /-\w+\|.*\+/.test(order.join(',')) || delsBefore.length > 0, order.slice(0, 8).join(' '))
+
+// 忙的时候点重绘：必须 409，而且 chartDays 不能被偷偷写进去
+const beforeCfg = (await (async () => {
+  const handler = [...routes.values()].find((r) => r.kind === 'prefix')
+  const out = { body: '' }
+  const res = { writeHead() {}, end(b) { out.body = String(b || '') } }
+  await handler.handler({ method: 'GET', url: '/api/bili-vix/state', async *[Symbol.asyncIterator]() {} }, res)
+  return JSON.parse(out.body).config.chartDays
+})())
+
+const held = mod.withTask('refresh', async () => { await sleep(400); return { ok: true } })
+await sleep(50)
+const rDraw = await call('/redraw', { chartDays: 17 })
+check('忙时重绘被拒', rDraw.ok === false && rDraw.busy === true, rDraw.error || '')
+await held
+
+const afterCfg = (await (async () => {
+  const handler = [...routes.values()].find((r) => r.kind === 'prefix')
+  const out = { body: '' }
+  const res = { writeHead() {}, end(b) { out.body = String(b || '') } }
+  await handler.handler({ method: 'GET', url: '/api/bili-vix/state', async *[Symbol.asyncIterator]() {} }, res)
+  return JSON.parse(out.body).config.chartDays
+})())
+check('被拒后配置没被改', afterCfg === beforeCfg, `${beforeCfg} → ${afterCfg}`)
+
+// 锁跨热重载共用：重载出来的新模块拿到的必须是同一把
+const fresh = await import(`../index.js?x=${Date.now()}`)
+const busyFromNewModule = await fresh.withTask('rescore', async () => ({ ok: true }))
+const held2 = mod.withTask('refresh', async () => { await sleep(200); return { ok: true } })
+await sleep(30)
+const busy2 = await fresh.withTask('rescore', async () => ({ ok: true }))
+await held2
+check('重载后的新模块与老模块共用一把锁', busy2.busy === true, busy2.error || '')
+check('空锁时新模块能进', busyFromNewModule.ok === true)
 
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)

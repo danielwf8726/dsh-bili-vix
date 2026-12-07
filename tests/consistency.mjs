@@ -159,5 +159,18 @@ const hadText = !!store.textsOf('BVoldcm')
 check('原文确实被清了', !hadText || (store.textsOf('BVoldcm').subtitle || '') === '', String(hadText))
 check('计数没跟着原文被删', store.cmEmptyOf('BVoldcm') === 1, String(store.cmEmptyOf('BVoldcm')))
 
+// ⑰ 只有评论、没有字幕的视频：确认评论为空后也要归零（不能因为没有文本就跳过）
+store.upsertVideo({ bvid: 'BVcmOnly', mid: '7', uname: 'z', title: 't', pubdate: '2026-12-07T13:00:00+08:00', view: 300, like_n: 3, coin: 1, fav: 1, reply: 1, danmaku: 0 })
+store.upsertText({ bvid: 'BVcmOnly', comments: ['冲啊，利好，满仓'], cmState: 'ok' })
+await m.scoreStore(store)
+const o0 = store.db.prepare("SELECT comment_pol FROM scores WHERE bvid='BVcmOnly'").get()
+check('只有评论也能算出评论分', o0.comment_pol > 0, String(o0.comment_pol))
+store.upsertText({ bvid: 'BVcmOnly', comments: [], cmState: 'ok' })
+await m.scoreStore(store)
+store.upsertText({ bvid: 'BVcmOnly', comments: [], cmState: 'ok' })
+const rO = await m.scoreStore(store)
+const o1 = store.db.prepare("SELECT comment_pol FROM scores WHERE bvid='BVcmOnly'").get()
+check('评论确认空了照样归零（无字幕也不跳过）', o1.comment_pol === 0 && rO.scored === 1, `${o1.comment_pol}/${rO.scored}`)
+
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)

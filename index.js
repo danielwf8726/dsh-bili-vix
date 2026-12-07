@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.29'
+const VERSION = '0.7.30'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -116,14 +116,16 @@ function cnHhmm(date) {
  * 采集 / 打分 / 合成 / 清理 / 重打分 任意两个交错跑，都会把「视频已入库但文本没到」
  * 的中间态拿去打分，所以这些入口全部走这把锁，同一时刻只允许一个。
  */
-const TASK = { name: '', since: 0 }
+// 锁挂在 globalThis 上：热重载会换一份模块，模块级变量就是两把锁了，那样挡不住跨实例并发
+const TASK_KEY = Symbol.for('dsh-bili-vix.task-lock')
+const TASK = globalThis[TASK_KEY] || (globalThis[TASK_KEY] = { name: '', since: 0 })
 export function taskRunning() {
   return TASK.name
 }
 const TASK_LABELS = {
   refresh: '刷新', backfill: '回溯', 'backfill-new': '补新 UP', refetch: '重新采集',
   rescore: '重打分', cleanup: '清理', prune: '清理旧数据', redraw: '重绘', calibrate: '标定',
-  'refill-text': '补字幕', purge: '清演示数据', reload: '热重载',
+  'refill-text': '补字幕', purge: '清演示数据', reload: '热重载', config: '保存配置',
 }
 export function busyPayload() {
   const label = TASK_LABELS[TASK.name] || TASK.name
@@ -1017,16 +1019,17 @@ export async function scoreStore(store, { mode = 'pending', only = null } = {}) 
   } else {
     for (const v of pending) pick.set(v.bvid, v)    // 新视频总要打分
     for (const v of known) {
-      if (!staleOf(v)) continue
-      // 文本变没了（被清理）不算「输入更新」，没有可判的东西，保持冻结
-      if (!hasText(v.bvid)) continue
+      const confirmedEmpty = store.cmEmptyOf(v.bvid) >= 2 && (v.comment_pol || 0) !== 0
+      if (!staleOf(v) && !confirmedEmpty) continue
+      // 文本变没了（被清理）不算「输入更新」；但「评论确认空了」是明确的输入变化，要算
+      if (!hasText(v.bvid) && !confirmedEmpty) continue
       pick.set(v.bvid, v)
     }
   }
   if (mode === 'force' && !onlySet) {
     for (const v of all) {
       // 原文已被清理、重抓也没拿到的，算不出可靠结果 → 保留旧分数，绝不退化成「只靠标题」
-      if (!hasText(v.bvid) && oldOf.has(v.bvid)) {
+      if (!hasText(v.bvid) && oldOf.has(v.bvid) && store.cmEmptyOf(v.bvid) < 2) {
         // 极性冻结，但强度按新标尺拉齐（同一把尺，才不会同一天里两种口径混着算）
         if (knots.length) store.updateArousal(v.bvid, arousalOf(engagement(v), knots))
         kept += 1
@@ -2040,6 +2043,7 @@ export function mountRoutes(ctx) {
       }
     }
 
+    const LIVE = { disposed: false }
     const disposers = []
     const register = (route) => {
       const d = ctx.webServer.register(route)
@@ -2065,6 +2069,10 @@ export function mountRoutes(ctx) {
       handler: async (req, res) => {
         const url = new URL(req.url, 'http://127.0.0.1')
         const p = url.pathname.slice(ROUTE_BASE.length) || '/'
+        // 已经被重载掉的旧实例：迟到的写请求直接拒，别让它跟新实例一起改库
+        if (LIVE.disposed && req.method !== 'GET') {
+          return send(res, 503, { ok: false, error: '插件已重载，刷新一下面板再试' })
+        }
         try {
           if (req.method === 'GET' && (p === '/' || p === '/state')) return send(res, 200, stateOf(store))
 
@@ -2119,17 +2127,22 @@ export function mountRoutes(ctx) {
 
           if (req.method === 'POST' && p === '/config') {
             const patch = await readBody(req) || {}
-            // 灵敏度只有 0.2~5 有用，超范围的值存进去也只会被夹到 5，不如当场夹好
-            if (patch.gain !== undefined) {
-              const g = Math.max(0.2, Math.min(5, Number(patch.gain) || 1.5))
-              if (g !== Number(patch.gain)) log(`灵敏度 ${patch.gain} 超出 0.2–5，已按 ${g} 保存`)
-              patch.gain = g
-            }
-            const next = store.setConfig(patch)
-            // 改了区间阈值就顺手重算档位，别让库里的 band 和曲线上的虚线打架
-            let days = 0
-            if (patch.bands) { try { days = aggregateStore(store) } catch (err) { logErr('改阈值后重算失败：' + (err?.message ?? err)) } }
-            return send(res, 200, { ok: true, config: next, days, state: days ? stateOf(store) : undefined })
+            // 配置写也进同一把锁：任务在跑的时候改口径，会让这一轮的采集/打分前后不一致
+            const r = await withTask('config', async () => {
+              // 灵敏度只有 0.2~5 有用，超范围的值存进去也只会被夹到 5，不如当场夹好
+              if (patch.gain !== undefined) {
+                const g = Math.max(0.2, Math.min(5, Number(patch.gain) || 1.5))
+                if (g !== Number(patch.gain)) log(`灵敏度 ${patch.gain} 超出 0.2–5，已按 ${g} 保存`)
+                patch.gain = g
+              }
+              const next = store.setConfig(patch)
+              // 改了区间阈值就顺手重算档位，别让库里的 band 和曲线上的虚线打架
+              let days = 0
+              if (patch.bands) { try { days = aggregateStore(store) } catch (err) { logErr('改阈值后重算失败：' + (err?.message ?? err)) } }
+              return { ok: true, config: next, days }
+            })
+            if (r.busy) return send(res, 409, r)
+            return send(res, 200, { ...r, state: r.days ? stateOf(store) : undefined })
           }
 
           if (req.method === 'POST' && p === '/refresh') {
@@ -2248,11 +2261,12 @@ export function mountRoutes(ctx) {
           if (req.method === 'POST' && p === '/redraw') {
             const body = await readBody(req)
             const r = await withTask('redraw', async () => {
+              // 配置和重绘必须在同一个临界区：忙的时候连配置都不许写，否则 409 了还留下改动
+              if (body.chartDays) store.setConfig({ chartDays: Number(body.chartDays) })
               await primeCalendar(store)
               const out = redraw(store)
               return { ok: true, ...out }
             })
-            if (body.chartDays) store.setConfig({ chartDays: Number(body.chartDays) })
             return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
           }
 
@@ -2293,6 +2307,7 @@ export function mountRoutes(ctx) {
       dispose() {
         if (disposed) return
         disposed = true
+        LIVE.disposed = true
         clearInterval(timer)
         for (const d of disposers) { try { d() } catch { /* 收摊 */ } }
       },
