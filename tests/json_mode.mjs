@@ -51,5 +51,21 @@ check('文本状态也被持久化',
   Object.values(json.texts).every((t) => !!t.subState),
   JSON.stringify(Object.values(json.texts).map((t) => t.subState)))
 
+// 评论专用归零在 JSON 模式同样成立（只改 comment_pol，其余不动）
+const store2 = new m.Store()
+store2.upsertText({ bvid: 'BVj2', comments: ['冲啊，利好，满仓'], cmState: 'ok' })
+await m.scoreStore(store2)
+const jb = JSON.parse(JSON.stringify(store2.data.scores.BVj2))
+store2.upsertText({ bvid: 'BVj2', comments: [], cmState: 'ok' })
+store2.upsertText({ bvid: 'BVj2', comments: [], cmState: 'ok' })
+const rz = await m.scoreStore(store2)
+const ja = store2.data.scores.BVj2
+check('JSON：评论分归零', ja.comment_pol === 0 && (rz.scored + rz.zeroed) >= 1, `${ja.comment_pol}/${rz.scored}+${rz.zeroed}`)
+check('JSON：只改评论分', ['subtitle_pol', 'danmaku_pol', 'title_pol', 'arousal', 'model'].every((k) => String(ja[k]) === String(jb[k])),
+  JSON.stringify({ before: jb, after: ja }))
+const persist = new m.Store()
+check('JSON：重开后归零结果还在', (persist.data.scores.BVj2.comment_pol || 0) === 0)
+check('JSON：归零标记落盘', (persist.data.meta.BVj2?.cm_zero_at || '') !== '')
+
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)

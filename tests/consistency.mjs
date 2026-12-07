@@ -170,7 +170,71 @@ await m.scoreStore(store)
 store.upsertText({ bvid: 'BVcmOnly', comments: [], cmState: 'ok' })
 const rO = await m.scoreStore(store)
 const o1 = store.db.prepare("SELECT comment_pol FROM scores WHERE bvid='BVcmOnly'").get()
-check('评论确认空了照样归零（无字幕也不跳过）', o1.comment_pol === 0 && rO.scored === 1, `${o1.comment_pol}/${rO.scored}`)
+check('评论确认空了照样归零（无字幕也不跳过）', o1.comment_pol === 0 && rO.zeroed === 1, `${o1.comment_pol}/zeroed ${rO.zeroed}`)
+
+// ── 评论专用归零（三种模式都要成立，且只动 comment_pol） ──────────────
+const snapOf = (bvid) => store.db.prepare('SELECT * FROM scores WHERE bvid=?').get(bvid)
+const onlyCmChanged = (a2, b2) => {
+  const keys = Object.keys(a2).filter((k) => k !== 'comment_pol')
+  return keys.every((k) => String(a2[k]) === String(b2[k]))
+}
+const seedCmOnly = async (bvid) => {
+  store.upsertVideo({ bvid, mid: '8', uname: 'c', title: 't', pubdate: '2026-12-07T14:00:00+08:00', view: 400, like_n: 4, coin: 1, fav: 1, reply: 1, danmaku: 0 })
+  store.upsertText({ bvid, comments: ['冲啊，利好，满仓'], cmState: 'ok' })
+  await m.scoreStore(store)
+  store.upsertText({ bvid, comments: [], cmState: 'ok' })   // 第一次空：保留
+  store.upsertText({ bvid, comments: [], cmState: 'ok' })   // 第二次空：确认
+}
+
+const MODES = [
+  ['普通模式', () => m.scoreStore(store)],
+  ['强制模式', () => m.scoreStore(store, { mode: 'force' })],
+  ['定向模式', (bvid) => m.scoreStore(store, { only: [bvid] })],
+]
+for (const [idx, [name, run]] of MODES.entries()) {
+  const bvid = `BVzero${idx}`
+  await seedCmOnly(bvid)
+  const before = snapOf(bvid)
+  check(`${name}：确认空前评论分非零`, (before.comment_pol || 0) !== 0, String(before.comment_pol))
+  const rr = await run(bvid)
+  const after = snapOf(bvid)
+  check(`${name}：评论分归零`, after.comment_pol === 0, String(after.comment_pol))
+  check(`${name}：其余字段一个没动`, onlyCmChanged(before, after),
+    Object.keys(before).filter((k) => k !== 'comment_pol' && String(before[k]) !== String(after[k])).join(','))
+  const again = await m.scoreStore(store)
+  check(`${name}：下一次刷新不再重算`, again.scored === 0 && again.modelHits === 0, `${again.scored}/${again.modelHits}`)
+}
+
+// 单次空 / 抓取失败都不能归零
+store.upsertVideo({ bvid: 'BVonce', mid: '9', uname: 'o', title: 't', pubdate: '2026-12-07T15:00:00+08:00', view: 400, like_n: 4, coin: 1, fav: 1, reply: 1, danmaku: 0 })
+store.upsertText({ bvid: 'BVonce', comments: ['看多，冲'], cmState: 'ok' })
+await m.scoreStore(store)
+store.upsertText({ bvid: 'BVonce', comments: [], cmState: 'ok' })
+await m.scoreStore(store)
+const once1 = snapOf('BVonce')
+check('单次空不归零', (once1.comment_pol || 0) !== 0, String(once1.comment_pol))
+store.upsertText({ bvid: 'BVonce', comments: [], cmState: 'fail' })   // 失败不推进计数
+await m.scoreStore(store)
+check('抓取失败不算确认', (snapOf('BVonce').comment_pol || 0) !== 0, String(snapOf('BVonce').comment_pol))
+
+// 同时补到新字幕：走正常评分，不能被「评论归零」抢走
+store.upsertVideo({ bvid: 'BVboth', mid: '10', uname: 'b', title: 't', pubdate: '2026-12-07T16:00:00+08:00', view: 400, like_n: 4, coin: 1, fav: 1, reply: 1, danmaku: 0 })
+store.upsertText({ bvid: 'BVboth', comments: ['看多，冲'], cmState: 'ok' })
+await m.scoreStore(store)
+store.upsertText({ bvid: 'BVboth', comments: [], cmState: 'ok' })
+store.upsertText({ bvid: 'BVboth', comments: [], cmState: 'ok' })
+store.upsertText({ bvid: 'BVboth', subtitle: '跌停割肉，恐慌跑路', subState: 'ok' })
+const rBoth = await m.scoreStore(store)
+const both = snapOf('BVboth')
+check('补到新字幕照常评分', rBoth.scored === 1 && rBoth.zeroed === 0, `${rBoth.scored}/${rBoth.zeroed}`)
+check('评论分也在这次评分里归零', both.comment_pol === 0, String(both.comment_pol))
+check('字幕极性算进去了', both.subtitle_pol < 0, String(both.subtitle_pol))
+
+// 重开存储后仍然成立（归零标记跟原文分开存）
+const reopened = new m.Store()
+const zRow = reopened.db.prepare("SELECT comment_pol FROM scores WHERE bvid='BVzero0'").get()
+check('重开后归零结果还在', (zRow?.comment_pol ?? -1) === 0, String(zRow?.comment_pol))
+check('重开后归零标记还在', !!reopened.db.prepare("SELECT cm_zero_at FROM text_meta WHERE cm_zero_at IS NOT NULL LIMIT 1").get())
 
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)

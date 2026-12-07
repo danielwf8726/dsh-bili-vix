@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.30'
+const VERSION = '0.7.31'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -118,7 +118,7 @@ function cnHhmm(date) {
  */
 // 锁挂在 globalThis 上：热重载会换一份模块，模块级变量就是两把锁了，那样挡不住跨实例并发
 const TASK_KEY = Symbol.for('dsh-bili-vix.task-lock')
-const TASK = globalThis[TASK_KEY] || (globalThis[TASK_KEY] = { name: '', since: 0 })
+const TASK = globalThis[TASK_KEY] || (globalThis[TASK_KEY] = { name: '', since: 0, owner: '' })
 export function taskRunning() {
   return TASK.name
 }
@@ -131,15 +131,40 @@ export function busyPayload() {
   const label = TASK_LABELS[TASK.name] || TASK.name
   return { ...LAST, ok: false, busy: true, running: TASK.name, error: `${label}正在跑，等它完了再来` }
 }
-export async function withTask(name, fn) {
+export function deadPayload() {
+  return { ...LAST, ok: false, dead: true, error: '插件已重载，刷新一下面板再试' }
+}
+/** HTTP 状态：失活 503 > 忙 409 > 正常 200 */
+export function codeOf(r) {
+  if (r?.dead) return 503
+  if (r?.busy) return 409
+  return r?.ok === false ? 500 : 200
+}
+
+/**
+ * 全局唯一写锁。opts.alive 是「这个实例还活着吗」，在准入和占锁后各查一次：
+ * 请求读完正文可能已经过去很久（热重载就发生在这个空档里），只查进门那次是不够的。
+ * 检查与占锁之间不允许有任何 await，否则又会出现两个持有者。
+ */
+export async function withTask(name, fn, opts = {}) {
+  const alive = typeof opts.alive === 'function' ? opts.alive : null
+  if (alive && !alive()) return deadPayload()
   if (TASK.name) return busyPayload()
+  const token = `${name}#${Date.now().toString(36)}#${Math.random().toString(36).slice(2, 8)}`
   TASK.name = name
   TASK.since = Date.now()
+  TASK.owner = token
   try {
+    // 占锁之后再确认一次（同步检查，中间没有 await）
+    if (alive && !alive()) return deadPayload()
     return await fn()
   } finally {
-    TASK.name = ''
-    TASK.since = 0
+    // 只有持有者能放开：别的实例/迟到的收摊都不许清别人手里的锁
+    if (TASK.owner === token) {
+      TASK.name = ''
+      TASK.since = 0
+      TASK.owner = ''
+    }
   }
 }
 
@@ -191,7 +216,7 @@ CREATE TABLE IF NOT EXISTS texts (
   bvid TEXT PRIMARY KEY, subtitle TEXT, comments TEXT, danmaku TEXT,
   sub_state TEXT, cm_state TEXT, fetched_at TEXT, cm_empty INTEGER
 );
-CREATE TABLE IF NOT EXISTS text_meta (bvid TEXT PRIMARY KEY, cm_empty INTEGER);
+CREATE TABLE IF NOT EXISTS text_meta (bvid TEXT PRIMARY KEY, cm_empty INTEGER, cm_zero_at TEXT);
 CREATE TABLE IF NOT EXISTS scores (
   bvid TEXT PRIMARY KEY, subtitle_pol REAL, comment_pol REAL, danmaku_pol REAL,
   title_pol REAL, arousal REAL, model TEXT, text_sig TEXT
@@ -238,6 +263,7 @@ export class Store {
           'ALTER TABLE texts ADD COLUMN fetched_at TEXT',
           'ALTER TABLE scores ADD COLUMN text_sig TEXT',
           'ALTER TABLE texts ADD COLUMN cm_empty INTEGER',
+          'ALTER TABLE text_meta ADD COLUMN cm_zero_at TEXT',
         ]) { try { this.db.exec(ddl) } catch { /* 已有该列 */ } }
         // 老数据的 day 从 pubdate 回填（按东八区，不是 UTC）
         try {
@@ -484,6 +510,30 @@ export class Store {
     }
     const t = this.data.texts[bvid] || { bvid, comments: [], danmaku: [], cmEmpty: 0 }
     this.data.texts[bvid] = { ...t, subtitle: state === 'ok' ? subtitle : (t.subtitle ?? ''), subState: state }
+  }
+
+  /**
+   * 评论通道归零：只改 comment_pol 一列。
+   * 字幕/弹幕/标题极性、互动强度、模型来源、输入指纹全部原样保留，也不重跑模型或词典。
+   */
+  zeroCommentPolarity(bvid) {
+    if (this.mode === 'sqlite') {
+      this.db.prepare('UPDATE scores SET comment_pol=0 WHERE bvid=?').run(bvid)
+      return
+    }
+    if (this.data.scores[bvid]) this.data.scores[bvid].comment_pol = 0
+  }
+
+  /** 记下「这次确认为空已经处理过了」，跟原文分开存，清理/重开都还在 */
+  markCmZeroed(bvid) {
+    const now = new Date().toISOString()
+    if (this.mode === 'sqlite') {
+      this.db.prepare(`INSERT INTO text_meta(bvid,cm_empty,cm_zero_at) VALUES(?,?,?)
+        ON CONFLICT(bvid) DO UPDATE SET cm_zero_at=excluded.cm_zero_at`).run(bvid, 2, now)
+      return
+    }
+    this.data.meta = this.data.meta || {}
+    this.data.meta[bvid] = { ...(this.data.meta[bvid] || {}), cm_empty: 2, cm_zero_at: now }
   }
 
   /** 只改强度（互动分位），不动极性：换标尺时把老记录拉齐，避免同一天里混两把尺 */
@@ -1009,40 +1059,36 @@ export async function scoreStore(store, { mode = 'pending', only = null } = {}) 
     return sig !== textSig(v.title, textOf(v.bvid))
   }
 
-  const pick = new Map()
   // 传了 only（哪怕是空数组）就严格按它来：空集合 = 一条都不处理，绝不退化成全库
   const onlySet = Array.isArray(only) ? new Set(only) : null
+  if (onlySet && onlySet.size === 0) {
+    return { scored: 0, zeroed: 0, modelHits: 0, useModel: false, kept: 0 }
+  }
+  const inScope = (v) => !onlySet || onlySet.has(v.bvid)
+
+  // 普通/强制/定向共用一套分类：能算分的去算分，「只有确认空评论」的走局部归零，其余冻结
+  const queue = []
+  const zeroQueue = []
   let kept = 0
-  if (onlySet) {
-    // 定向重算：只算点名的那几条（比如刚补到字幕的），别的记录一律不动
-    for (const v of all) if (onlySet.has(v.bvid) && hasText(v.bvid)) pick.set(v.bvid, v)
-  } else {
-    for (const v of pending) pick.set(v.bvid, v)    // 新视频总要打分
-    for (const v of known) {
-      const confirmedEmpty = store.cmEmptyOf(v.bvid) >= 2 && (v.comment_pol || 0) !== 0
-      if (!staleOf(v) && !confirmedEmpty) continue
-      // 文本变没了（被清理）不算「输入更新」；但「评论确认空了」是明确的输入变化，要算
-      if (!hasText(v.bvid) && !confirmedEmpty) continue
-      pick.set(v.bvid, v)
+  for (const v of pending) if (inScope(v)) queue.push(v)    // 新视频没有旧分，总要打分
+  for (const v of known) {
+    if (!inScope(v)) continue
+    const hasNow = hasText(v.bvid)
+    // 有真实文本 + （输入变了 或 显式强制重算）→ 正常评分（评论若确认空，会在评分里归零）
+    if (hasNow && (staleOf(v) || mode === 'force' || onlySet)) { queue.push(v); continue }
+    // 没有可评分的新输入，但评论已确认空两次且旧评论分非零 → 评论专用更新
+    if (store.cmEmptyOf(v.bvid) >= 2 && (v.comment_pol || 0) !== 0) { zeroQueue.push(v); continue }
+    if (mode === 'force' && knots.length) {
+      // 极性冻结，但强度按新标尺拉齐（同一把尺，才不会同一天里两种口径混着算）
+      store.updateArousal(v.bvid, arousalOf(engagement(v), knots))
     }
+    kept += 1
   }
-  if (mode === 'force' && !onlySet) {
-    for (const v of all) {
-      // 原文已被清理、重抓也没拿到的，算不出可靠结果 → 保留旧分数，绝不退化成「只靠标题」
-      if (!hasText(v.bvid) && oldOf.has(v.bvid) && store.cmEmptyOf(v.bvid) < 2) {
-        // 极性冻结，但强度按新标尺拉齐（同一把尺，才不会同一天里两种口径混着算）
-        if (knots.length) store.updateArousal(v.bvid, arousalOf(engagement(v), knots))
-        kept += 1
-        continue
-      }
-      pick.set(v.bvid, v)
-    }
-  }
-  const queue = [...pick.values()]
   if (useModel) queue.sort((a, b) => String(b.pubdate).localeCompare(String(a.pubdate)))
   let modelHits = 0
 
   log(`开始打分：${mode === 'force' ? '全量' : '增量'} ${queue.length} 条`
+    + (zeroQueue.length ? `，评论归零 ${zeroQueue.length} 条` : '')
     + (kept ? `（保留旧分 ${kept} 条）` : '')
     + `（${useModel ? `模型 ${cfg.modelProvider}/${cfg.modelId}` : '词典法'}）`)
   let done = 0
@@ -1097,9 +1143,18 @@ export async function scoreStore(store, { mode = 'pending', only = null } = {}) 
       model: modelTag,
       text_sig: textSig(v.title, t),
     })
+    // 这次评分里顺手把评论清零了：也记一笔确认事件
+    if (cmEmpty >= 2) store.markCmZeroed(v.bvid)
   }
+  // 评论专用更新：只置零 comment_pol，别的字段一个字都不改，也不碰模型
+  for (const v of zeroQueue) {
+    store.zeroCommentPolarity(v.bvid)
+    store.markCmZeroed(v.bvid)
+  }
+  if (zeroQueue.length) log(`评论已确认为空：${zeroQueue.length} 条只归零评论分（其余评分保持不动）`)
+
   store.flush()
-  return { scored: queue.length, modelHits, useModel, kept }
+  return { scored: queue.length, zeroed: zeroQueue.length, modelHits, useModel, kept }
 }
 
 // ─────────────────────────────────────────────────────────────── 合成
@@ -2044,6 +2099,8 @@ export function mountRoutes(ctx) {
     }
 
     const LIVE = { disposed: false }
+    // 本实例专属的准入：失活 503、忙 409
+    const run = (name, fn) => withTask(name, fn, { alive: () => !LIVE.disposed })
     const disposers = []
     const register = (route) => {
       const d = ctx.webServer.register(route)
@@ -2128,7 +2185,7 @@ export function mountRoutes(ctx) {
           if (req.method === 'POST' && p === '/config') {
             const patch = await readBody(req) || {}
             // 配置写也进同一把锁：任务在跑的时候改口径，会让这一轮的采集/打分前后不一致
-            const r = await withTask('config', async () => {
+            const r = await run('config', async () => {
               // 灵敏度只有 0.2~5 有用，超范围的值存进去也只会被夹到 5，不如当场夹好
               if (patch.gain !== undefined) {
                 const g = Math.max(0.2, Math.min(5, Number(patch.gain) || 1.5))
@@ -2141,21 +2198,21 @@ export function mountRoutes(ctx) {
               if (patch.bands) { try { days = aggregateStore(store) } catch (err) { logErr('改阈值后重算失败：' + (err?.message ?? err)) } }
               return { ok: true, config: next, days }
             })
-            if (r.busy) return send(res, 409, r)
+            if (r.busy || r.dead) return send(res, codeOf(r), r)
             return send(res, 200, { ...r, state: r.days ? stateOf(store) : undefined })
           }
 
           if (req.method === 'POST' && p === '/refresh') {
             const body = await readBody(req)
-            const r = await withTask('refresh', () => refresh(store, { demo: !!body.demo }))
-            if (r.busy) return send(res, 409, r)
+            const r = await run('refresh', () => refresh(store, { demo: !!body.demo }))
+            if (r.busy || r.dead) return send(res, codeOf(r), r)
             return send(res, 200, { ok: !!r.ok, last: r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/backfill') {
             const body = await readBody(req)
-            const r = await withTask('backfill', () => backfill(store, body.days))
-            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
+            const r = await run('backfill', () => backfill(store, body.days))
+            return send(res, codeOf(r), { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'GET' && p === '/logs') {
@@ -2171,36 +2228,36 @@ export function mountRoutes(ctx) {
           if (req.method === 'POST' && p === '/prune-old') {
             const body = await readBody(req)
             const n = Math.max(1, Number(body.days || store.getConfig().backfillDays || 30))
-            const r = await withTask('prune', async () => {
+            const r = await run('prune', async () => {
               const out = trimWindow(store, n)
               const days = aggregateStore(store)
               if (body.saveWindow) store.setConfig({ backfillDays: n })
               log(`清理旧数据：早于 ${out.cutoff} 删 ${out.removed} 条，超量删 ${out.trimmed} 条，剩 ${store.counts().videos} 条`)
               return { ok: true, ...out, days }
             })
-            return send(res, r.busy ? 409 : 200, { ...r, counts: store.counts(), state: stateOf(store) })
+            return send(res, codeOf(r), { ...r, counts: store.counts(), state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/purge-demo') {
-            const r = await withTask('purge', async () => {
+            const r = await run('purge', async () => {
               const removed = store.purgeDemo()
               const days = aggregateStore(store)
               log(`手动清演示数据：${removed} 条`)
               return { ok: true, removed, days }
             })
-            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
+            return send(res, codeOf(r), { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/cleanup') {
             const body = await readBody(req)
             const keep = Number(body.keepRawDays ?? store.getConfig().keepRawDays ?? 7)
-            const r = await withTask('cleanup', async () => ({ ok: true, ...store.cleanup(keep) }))
-            return send(res, r.busy ? 409 : 200, { ...r, counts: store.counts() })
+            const r = await run('cleanup', async () => ({ ok: true, ...store.cleanup(keep) }))
+            return send(res, codeOf(r), { ...r, counts: store.counts() })
           }
 
           if (req.method === 'POST' && p === '/reload') {
             // 重载会拆路由、换整份实例，全程占锁：中途不许别的任务插进来
-            const r = await withTask('reload', async () => {
+            const r = await run('reload', async () => {
               try {
                 const old = INSTANCE
                 // 先拆旧路由再挂新路由，否则会撞 duplicate exact route
@@ -2216,25 +2273,25 @@ export function mountRoutes(ctx) {
                 return { ok: false, error: String(err?.message ?? err) }
               }
             })
-            return send(res, r.ok ? 200 : (r.busy ? 409 : 500), r)
+            return send(res, codeOf(r), r)
           }
 
           if (req.method === 'POST' && p === '/backfill-new') {
             const body = await readBody(req)
             const days = Number(body.days || store.getConfig().backfillDays || 30)
-            const r = await withTask('backfill-new', () => backfillNewUps(store, { days, uid: body.uid ? String(body.uid) : '' }))
-            return send(res, r.busy ? 409 : 200, { ok: !!r.ok, ...r })
+            const r = await run('backfill-new', () => backfillNewUps(store, { days, uid: body.uid ? String(body.uid) : '' }))
+            return send(res, codeOf(r), { ok: !!r.ok, ...r })
           }
 
           if (req.method === 'POST' && p === '/refetch') {
             const body = await readBody(req)
-            const r = await withTask('refetch', () => refetchAll(store, { days: Number(body.days) || 7 }))
-            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
+            const r = await run('refetch', () => refetchAll(store, { days: Number(body.days) || 7 }))
+            return send(res, codeOf(r), { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/refill-text') {
             const body = await readBody(req)
-            const r = await withTask('refill-text', async () => {
+            const r = await run('refill-text', async () => {
               const out = await refillText(store, { limit: Number(body.limit) || 80 })
               // 只重算刚补到文本的那几条（定向重算），别动全库
               const scored = out.filledIds?.length
@@ -2243,38 +2300,38 @@ export function mountRoutes(ctx) {
               const days = aggregateStore(store)
               return { ok: true, ...out, scored: scored.scored, days }
             })
-            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
+            return send(res, codeOf(r), { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/rescore') {
             // 强制重打分：按当前文本（含后补的字幕/评论）重算；
             // 不再整表删分数——原文已清理、重抓也没拿到的，保留旧分，避免退化成只看标题
-            const r = await withTask('rescore', async () => {
+            const r = await run('rescore', async () => {
               const scored = await scoreStore(store, { mode: 'force' })
               const days = aggregateStore(store)
               log(`重打分完成：${scored.scored} 条，模型命中 ${scored.modelHits || 0}，保留旧分 ${scored.kept || 0}`)
               return { ok: true, scored, days }
             })
-            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
+            return send(res, codeOf(r), { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/redraw') {
             const body = await readBody(req)
-            const r = await withTask('redraw', async () => {
+            const r = await run('redraw', async () => {
               // 配置和重绘必须在同一个临界区：忙的时候连配置都不许写，否则 409 了还留下改动
               if (body.chartDays) store.setConfig({ chartDays: Number(body.chartDays) })
               await primeCalendar(store)
               const out = redraw(store)
               return { ok: true, ...out }
             })
-            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
+            return send(res, codeOf(r), { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/calibrate') {
             const body = await readBody(req)
             const days = Number(body.days || store.getConfig().calibrateDays || 180)
-            const r = await withTask('calibrate', () => calibrate(store, days))
-            if (r.busy) return send(res, 409, r)
+            const r = await run('calibrate', () => calibrate(store, days))
+            if (r.busy || r.dead) return send(res, codeOf(r), r)
             if (body.apply) store.setConfig({ bands: r.bands, bandsAuto: true, calibrateDays: days })
             return send(res, 200, { ok: true, ...r, state: stateOf(store) })
           }
@@ -2295,7 +2352,7 @@ export function mountRoutes(ctx) {
     const timer = startTimer(store)
 
     if (store.counts().days === 0) {
-      withTask('refresh', () => refresh(store, { demo: true }))
+      run('refresh', () => refresh(store, { demo: true }))
         .catch((err) => log('首启演示数据失败：' + (err?.message ?? err)))
     }
 

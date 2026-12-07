@@ -117,5 +117,48 @@ await held2
 check('重载后的新模块与老模块共用一把锁', busy2.busy === true, busy2.error || '')
 check('空锁时新模块能进', busyFromNewModule.ok === true)
 
+// 运行中的任务，不许被重载中途拆掉
+const held3 = mod.withTask('refresh', async () => { await sleep(300); return { ok: true } })
+await sleep(40)
+const rReloadBusy = await call('/reload')
+check('任务在跑时重载被拒', rReloadBusy.ok === false && rReloadBusy.busy === true, rReloadBusy.error || '')
+await held3
+
+// 回调抛异常，锁要正常放开
+let threw = false
+try { await mod.withTask('probe', async () => { throw new Error('boom') }) } catch { threw = true }
+const afterThrow = await mod.withTask('probe', async () => ({ ok: true }))
+check('回调抛异常也释放锁', threw && afterThrow.ok === true)
+
+// 迟到旧请求：进门通过 → 卡在读正文 → 重载 → 新实例任务跑完 → 才放开正文
+const getState = async () => {
+  const handler = [...routes.values()].find((r) => r.kind === 'prefix')
+  const out = { body: '' }
+  const res = { writeHead() {}, end(b) { out.body = String(b || '') } }
+  await handler.handler({ method: 'GET', url: '/api/bili-vix/state', async *[Symbol.asyncIterator]() {} }, res)
+  return JSON.parse(out.body)
+}
+
+let releaseBody
+const gate = new Promise((r) => { releaseBody = r })
+const staleHandler = [...routes.values()].find((r) => r.kind === 'prefix')
+const late = { code: 0, body: '' }
+const lateRes = { writeHead(c) { late.code = c }, end(b) { late.body = String(b || '') } }
+async function* slowBody() { await gate; yield Buffer.from(JSON.stringify({ chartDays: 21 })) }
+const lateReq = { method: 'POST', url: '/api/bili-vix/redraw', async *[Symbol.asyncIterator]() { yield* slowBody() } }
+const lateCall = staleHandler.handler(lateReq, lateRes)
+await sleep(40)
+
+const rReload = await call('/reload')
+check('旧请求挂起时也能重载', rReload.ok === true, rReload.error || '')
+const rCfg = await call('/config', { chartDays: 42 })
+check('新实例先跑完一个写任务', rCfg.ok === true, rCfg.error || '')
+
+releaseBody()
+await lateCall
+check('迟到旧请求被拒（503）', late.code === 503, `${late.code} ${late.body.slice(0, 50)}`)
+const finalState = await getState()
+check('旧请求没有写进去', finalState.config.chartDays === 42, String(finalState.config.chartDays))
+
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)
