@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.26'
+const VERSION = '0.7.27'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -123,7 +123,7 @@ export function taskRunning() {
 const TASK_LABELS = {
   refresh: '刷新', backfill: '回溯', 'backfill-new': '补新 UP', refetch: '重新采集',
   rescore: '重打分', cleanup: '清理', prune: '清理旧数据', redraw: '重绘', calibrate: '标定',
-  'refill-text': '补字幕', purge: '清演示数据',
+  'refill-text': '补字幕', purge: '清演示数据', reload: '热重载',
 }
 export function busyPayload() {
   const label = TASK_LABELS[TASK.name] || TASK.name
@@ -147,16 +147,18 @@ export async function withTask(name, fn) {
  * 输入变了（比如字幕后来补到）就重算。老库没有指纹，视为「冻结」，不动。
  */
 function textSig(title, t) {
-  const sub = String(t?.subtitle || '')
-  const cm = asList(t?.comments)
-  const dm = asList(t?.danmaku)
   const raw = [
-    String(title || ''), sub.length, sub.slice(0, 160),
-    cm.length, cm.join('').slice(0, 160),
-    dm.length,
+    String(title || ''),
+    String(t?.subtitle || ''),
+    asList(t?.comments).join('\u0002'),
+    asList(t?.danmaku).join('\u0002'),
   ].join('\u0001')
-  let h = 0
-  for (let i = 0; i < raw.length; i += 1) h = (h * 31 + raw.charCodeAt(i)) | 0
+  // FNV-1a：整段内容都进哈希，别截断（截断会让「后半句从利好改成利空」也算没变）
+  let h = 0x811c9dc5
+  for (let i = 0; i < raw.length; i += 1) {
+    h ^= raw.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
   return `${raw.length}:${(h >>> 0).toString(36)}`
 }
 
@@ -184,7 +186,7 @@ CREATE TABLE IF NOT EXISTS videos (
 );
 CREATE TABLE IF NOT EXISTS texts (
   bvid TEXT PRIMARY KEY, subtitle TEXT, comments TEXT, danmaku TEXT,
-  sub_state TEXT, cm_state TEXT, fetched_at TEXT
+  sub_state TEXT, cm_state TEXT, fetched_at TEXT, cm_empty INTEGER
 );
 CREATE TABLE IF NOT EXISTS scores (
   bvid TEXT PRIMARY KEY, subtitle_pol REAL, comment_pol REAL, danmaku_pol REAL,
@@ -230,6 +232,7 @@ export class Store {
           'ALTER TABLE texts ADD COLUMN cm_state TEXT',
           'ALTER TABLE texts ADD COLUMN fetched_at TEXT',
           'ALTER TABLE scores ADD COLUMN text_sig TEXT',
+          'ALTER TABLE texts ADD COLUMN cm_empty INTEGER',
         ]) { try { this.db.exec(ddl) } catch { /* 已有该列 */ } }
         // 老数据的 day 从 pubdate 回填（按东八区，不是 UTC）
         try {
@@ -355,32 +358,49 @@ export class Store {
   upsertText(t) {
     const subState = t.subState || (String(t.subtitle ?? '').trim() ? 'ok' : 'none')
     const cmState = t.cmState || (asList(t.comments).length ? 'ok' : 'none')
+    const norm = (old) => {
+      const oldCm = asList(old.comments)
+      const newCm = Array.isArray(t.comments) ? t.comments : []
+      // 空值不覆盖已有内容；但「成功返回空」连续两次以上，就认定评论真的没了，允许归零
+      let cmEmpty = Number(old.cm_empty ?? old.cmEmpty ?? 0) || 0
+      let comments = oldCm
+      if (newCm.length) { comments = newCm; cmEmpty = 0 }
+      else if (cmState === 'ok') {
+        cmEmpty += 1
+        if (cmEmpty >= 2) comments = []
+      }
+      const newDm = Array.isArray(t.danmaku) ? t.danmaku : []
+      return {
+        subtitle: String(t.subtitle ?? '').trim() ? t.subtitle : (old.subtitle ?? ''),
+        comments,
+        danmaku: newDm.length ? newDm : asList(old.danmaku),
+        cmEmpty,
+      }
+    }
     if (this.mode === 'sqlite') {
       const old = this.db.prepare('SELECT * FROM texts WHERE bvid=?').get(t.bvid) || {}
-      // 空值永不覆盖已有内容：抓取失败/这次没拿到，不该把上次的好数据抹掉
-      const subtitle = String(t.subtitle ?? '').trim() ? t.subtitle : (old.subtitle ?? '')
-      const newCm = Array.isArray(t.comments) ? t.comments : []
-      const comments = newCm.length ? newCm : asList(old.comments)
-      const newDm = Array.isArray(t.danmaku) ? t.danmaku : []
-      const danmaku = newDm.length ? newDm : asList(old.danmaku)
+      const n = norm(old)
       this.db.prepare(`
-        INSERT INTO texts(bvid,subtitle,comments,danmaku,sub_state,cm_state,fetched_at)
-        VALUES(?,?,?,?,?,?,?)
+        INSERT INTO texts(bvid,subtitle,comments,danmaku,sub_state,cm_state,fetched_at,cm_empty)
+        VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(bvid) DO UPDATE SET
           subtitle=excluded.subtitle, comments=excluded.comments, danmaku=excluded.danmaku,
-          sub_state=excluded.sub_state, cm_state=excluded.cm_state, fetched_at=excluded.fetched_at
-      `).run(t.bvid, subtitle, JSON.stringify(comments), JSON.stringify(danmaku),
-        subState, cmState, new Date().toISOString())
+          sub_state=excluded.sub_state, cm_state=excluded.cm_state, fetched_at=excluded.fetched_at,
+          cm_empty=excluded.cm_empty
+      `).run(t.bvid, n.subtitle, JSON.stringify(n.comments), JSON.stringify(n.danmaku),
+        subState, cmState, new Date().toISOString(), n.cmEmpty)
       return
     }
     const old = this.data.texts[t.bvid] || {}
+    const n = norm(old)
     this.data.texts[t.bvid] = {
       bvid: t.bvid,
-      subtitle: String(t.subtitle ?? '').trim() ? t.subtitle : (old.subtitle ?? ''),
-      comments: asList(t.comments).length ? t.comments : asList(old.comments),
-      danmaku: asList(t.danmaku).length ? t.danmaku : asList(old.danmaku),
+      subtitle: n.subtitle,
+      comments: n.comments,
+      danmaku: n.danmaku,
       subState,
       cmState,
+      cmEmpty: n.cmEmpty,
     }
   }
 
@@ -899,7 +919,7 @@ export function applyMarketCtx(pol, arousal, ctx) {
   return Math.round(Math.max(-100, Math.min(100, mixed)) * 100) / 100
 }
 
-export async function scoreStore(store, { mode = 'pending' } = {}) {
+export async function scoreStore(store, { mode = 'pending', only = null } = {}) {
   const cfg = store.getConfig()
   const known = store.allVideosWithScore()
   const pending = store.pendingVideos()
@@ -922,15 +942,21 @@ export async function scoreStore(store, { mode = 'pending' } = {}) {
   }
 
   const pick = new Map()
-  for (const v of pending) pick.set(v.bvid, v)      // 新视频总要打分
-  for (const v of known) {
-    if (!staleOf(v)) continue
-    // 文本变没了（被清理）不算「输入更新」，没有可判的东西，保持冻结
-    if (!hasText(v.bvid)) continue
-    pick.set(v.bvid, v)
-  }
+  const onlySet = Array.isArray(only) && only.length ? new Set(only) : null
   let kept = 0
-  if (mode === 'force') {
+  if (onlySet) {
+    // 定向重算：只算点名的那几条（比如刚补到字幕的），别的记录一律不动
+    for (const v of all) if (onlySet.has(v.bvid) && hasText(v.bvid)) pick.set(v.bvid, v)
+  } else {
+    for (const v of pending) pick.set(v.bvid, v)    // 新视频总要打分
+    for (const v of known) {
+      if (!staleOf(v)) continue
+      // 文本变没了（被清理）不算「输入更新」，没有可判的东西，保持冻结
+      if (!hasText(v.bvid)) continue
+      pick.set(v.bvid, v)
+    }
+  }
+  if (mode === 'force' && !onlySet) {
     for (const v of all) {
       // 原文已被清理、重抓也没拿到的，算不出可靠结果 → 保留旧分数，绝不退化成「只靠标题」
       if (!hasText(v.bvid) && oldOf.has(v.bvid)) {
@@ -988,11 +1014,13 @@ export async function scoreStore(store, { mode = 'pending' } = {}) {
       }
     }
 
-    // 某一路这次没文本时保留上一版的这一路结果：只补回一路文本，不该把其他路复算不出的旧分抹成 0
+    // 某一路这次没文本时保留上一版的这一路结果：只补回一路文本，不该把其他路复算不出的旧分抹成 0。
+    // 例外：连续两次「成功返回空评论」= 评论真没了，这时允许归零。
+    const cmEmpty = Number(t.cm_empty ?? t.cmEmpty ?? 0) || 0
     store.upsertScore({
       bvid: v.bvid,
       subtitle_pol: canJudge ? applyMarketCtx(subPol, arousal, ctx) : (old?.subtitle_pol ?? 0),
-      comment_pol: comments.length ? listPolarity(comments) : (old?.comment_pol ?? 0),
+      comment_pol: comments.length ? listPolarity(comments) : (cmEmpty >= 2 ? 0 : (old?.comment_pol ?? 0)),
       danmaku_pol: dm.length ? listPolarity(dm) : (old?.danmaku_pol ?? 0),
       title_pol: polarity(v.title || ''),
       arousal,
@@ -1780,6 +1808,7 @@ export async function refillText(store, { limit = 80 } = {}) {
 
   let filled = 0
   let transcribed = 0
+  const filledIds = []
   const errors = []
   await mapLimit(rows, 3, async (r) => {
     const bvid = r.bvid
@@ -1803,6 +1832,7 @@ export async function refillText(store, { limit = 80 } = {}) {
           danmaku: asList(old.danmaku),
         })
         filled += 1
+        filledIds.push(bvid)
       } else {
         // 这次没拿到：只记失败状态，已有文本原样保留（upsertText 里空值不覆盖）
         store.upsertText({ bvid, subtitle: '', subState: 'fail' })
@@ -1813,7 +1843,7 @@ export async function refillText(store, { limit = 80 } = {}) {
   })
   store.flush()
   log(`补字幕：处理 ${rows.length} 条，补到 ${filled} 条（转写 ${transcribed}）`)
-  return { checked: rows.length, filled, transcribed, errors: errors.slice(0, 3) }
+  return { checked: rows.length, filled, transcribed, filledIds, errors: errors.slice(0, 3) }
 }
 
 /** 只按已存数据重绘指数（不抓网、不重新分析） */
@@ -2097,21 +2127,24 @@ export function mountRoutes(ctx) {
           }
 
           if (req.method === 'POST' && p === '/reload') {
-            if (taskRunning()) return send(res, 409, busyPayload())
-            try {
-              const old = INSTANCE
-              // 先拆旧路由再挂新路由，否则会撞 duplicate exact route
-              try { old?.dispose() } catch { /* 旧实例收摊失败也继续 */ }
-              const mod = await import(`./index.js?v=${Date.now()}`)
-              const inst = mod.mountRoutes(ctx)
-              INSTANCE = inst
-              // 重载出来的实例也要挂到 ctx 上：否则宿主再重载时它不会被拆，留下一套重复路由
-              ctx.effect(() => () => { try { inst.dispose() } catch { /* 收摊 */ } }, 'bili-vix: 热重载实例')
-              return send(res, 200, { ok: true, version: mod.default?.version || '', message: '已重载插件' })
-            } catch (err) {
-              logErr('热重载失败：' + (err?.message ?? err))
-              return send(res, 500, { ok: false, error: String(err?.message ?? err) })
-            }
+            // 重载会拆路由、换整份实例，全程占锁：中途不许别的任务插进来
+            const r = await withTask('reload', async () => {
+              try {
+                const old = INSTANCE
+                // 先拆旧路由再挂新路由，否则会撞 duplicate exact route
+                try { old?.dispose() } catch { /* 旧实例收摊失败也继续 */ }
+                const mod = await import(`./index.js?v=${Date.now()}`)
+                const inst = mod.mountRoutes(ctx)
+                INSTANCE = inst
+                // 重载出来的实例也要挂到 ctx 上：否则宿主再重载时它不会被拆，留下一套重复路由
+                ctx.effect(() => () => { try { inst.dispose() } catch { /* 收摊 */ } }, 'bili-vix: 热重载实例')
+                return { ok: true, version: mod.default?.version || '', message: '已重载插件' }
+              } catch (err) {
+                logErr('热重载失败：' + (err?.message ?? err))
+                return { ok: false, error: String(err?.message ?? err) }
+              }
+            })
+            return send(res, r.ok ? 200 : (r.busy ? 409 : 500), r)
           }
 
           if (req.method === 'POST' && p === '/backfill-new') {
@@ -2131,7 +2164,10 @@ export function mountRoutes(ctx) {
             const body = await readBody(req)
             const r = await withTask('refill-text', async () => {
               const out = await refillText(store, { limit: Number(body.limit) || 80 })
-              const scored = await scoreStore(store)
+              // 只重算刚补到文本的那几条（定向重算），别动全库
+              const scored = out.filledIds?.length
+                ? await scoreStore(store, { only: out.filledIds })
+                : { scored: 0 }
               const days = aggregateStore(store)
               return { ok: true, ...out, scored: scored.scored, days }
             })

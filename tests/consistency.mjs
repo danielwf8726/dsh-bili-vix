@@ -87,5 +87,46 @@ const s3 = store.db.prepare("SELECT * FROM scores WHERE bvid='BVlate'").get()
 check('字幕没了但旧字幕极性保留', s3.subtitle_pol === s2.subtitle_pol, `${s2.subtitle_pol} → ${s3.subtitle_pol}`)
 check('新来的评论算进去了', s3.comment_pol !== 0, String(s3.comment_pol))
 
+// ⑨ 指纹覆盖全文：长度一样、后半句改了，也必须重算
+const mkV = (bvid, mid) => ({
+  bvid, mid, uname: 'x', title: 't', pubdate: '2026-12-07T12:00:00+08:00',
+  view: 1000, like_n: 10, coin: 2, fav: 1, reply: 1, danmaku: 3,
+})
+store.upsertVideo(mkV('BVtail', '4'))
+store.upsertText({ bvid: 'BVtail', subtitle: '前半句一样后半句利好', subState: 'ok' })
+await m.scoreStore(store)
+const t1 = store.db.prepare("SELECT text_sig, subtitle_pol FROM scores WHERE bvid='BVtail'").get()
+store.upsertText({ bvid: 'BVtail', subtitle: '前半句一样后半句利空', subState: 'ok' })
+const rT = await m.scoreStore(store)
+const t2 = store.db.prepare("SELECT text_sig, subtitle_pol FROM scores WHERE bvid='BVtail'").get()
+check('同长度改后文也算输入变了', rT.scored === 1 && t2.text_sig !== t1.text_sig)
+check('极性跟着转向', t2.subtitle_pol < t1.subtitle_pol, `${t1.subtitle_pol} → ${t2.subtitle_pol}`)
+
+// ⑩ 弹幕条数不变、内容变了，也要重算
+store.upsertText({ bvid: 'BVtail', subtitle: '前半句一样后半句利空', danmaku: ['冲啊'], subState: 'ok' })
+await m.scoreStore(store)
+store.upsertText({ bvid: 'BVtail', subtitle: '前半句一样后半句利空', danmaku: ['完蛋'], subState: 'ok' })
+const rD = await m.scoreStore(store)
+check('弹幕内容变化会重算', rD.scored === 1, String(rD.scored))
+
+// ⑪ 空评论：单次不清零，连续两次才归零
+store.upsertVideo(mkV('BVcm', '5'))
+store.upsertText({ bvid: 'BVcm', subtitle: '突破新高', comments: ['冲啊，利好'], cmState: 'ok' })
+await m.scoreStore(store)
+const c0 = store.db.prepare("SELECT comment_pol FROM scores WHERE bvid='BVcm'").get()
+check('评论分先算出来', c0.comment_pol > 0, String(c0.comment_pol))
+store.upsertText({ bvid: 'BVcm', comments: [], cmState: 'ok' })
+await m.scoreStore(store)
+const c1 = store.db.prepare("SELECT comment_pol FROM scores WHERE bvid='BVcm'").get()
+check('单次空评论不清零（可能是限流）', c1.comment_pol === c0.comment_pol, String(c1.comment_pol))
+store.upsertText({ bvid: 'BVcm', comments: [], cmState: 'ok' })
+const rC = await m.scoreStore(store)
+const c2 = store.db.prepare("SELECT comment_pol FROM scores WHERE bvid='BVcm'").get()
+check('连续两次空评论才归零', c2.comment_pol === 0 && rC.scored >= 1, String(c2.comment_pol))
+
+// ⑫ 定向重算：只算点名的那条
+const rOnly = await m.scoreStore(store, { only: ['BVcm'] })
+check('定向重算只算指定的', rOnly.scored === 1, String(rOnly.scored))
+
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)
