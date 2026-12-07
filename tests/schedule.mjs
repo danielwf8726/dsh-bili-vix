@@ -14,7 +14,7 @@ const { dueSlot, Store } = await import('../index.js')
 
 const fails = []
 const check = (n, c, e = '') => { console.log((c ? '  ok   ' : '  FAIL ') + n + (e ? '  ' + e : '')); if (!c) fails.push(n) }
-const at = (hh, mm) => new Date(2026, 10, 27, hh, mm, 0)
+const at = (hh, mm) => new Date(`2026-11-27T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00+08:00`)
 
 const cfg = { refreshTimes: ['09:30', '21:30'] }
 check('未到点不跑', dueSlot(cfg, at(9, 29)) === '', dueSlot(cfg, at(9, 29)))
@@ -28,7 +28,7 @@ const store = new Store()
 store.setConfig({ refreshTimes: ['09:30'], refreshEnabled: true })
 const decide = (now) => {
   const c = store.getConfig()
-  const day = now.toISOString().slice(0, 10)
+  const day = new Date(now.getTime() + 8 * 3600e3).toISOString().slice(0, 10)
   const due = dueSlot(c, now)
   if (!due) return 'skip'
   const last = c.lastRefresh || {}
@@ -38,7 +38,7 @@ const decide = (now) => {
 }
 check('首次到点要跑', decide(at(9, 31)) === 'run')
 check('同档第二次跳过', decide(at(9, 40)) === 'skip')
-check('次日同一档重新跑', decide(new Date(2026, 10, 28, 9, 31)) === 'run')
+check('次日同一档重新跑', decide(new Date('2026-11-28T09:31:00+08:00')) === 'run')
 
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)

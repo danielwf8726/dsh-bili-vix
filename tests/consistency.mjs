@@ -37,7 +37,8 @@ check('首轮有分数', !!before && before.subtitle_pol !== 0, String(before?.s
 store.db.prepare("DELETE FROM texts WHERE bvid='BVtz'").run()   // 模拟 cleanup 清掉原文
 const r2 = await m.scoreStore(store, { mode: 'force' })
 const after = store.db.prepare("SELECT * FROM scores WHERE bvid='BVtz'").get()
-check('原文没了仍保留旧分', JSON.stringify(after) === JSON.stringify(before), `${before?.subtitle_pol} → ${after?.subtitle_pol}`)
+const polOf = (x) => [x?.subtitle_pol, x?.comment_pol, x?.danmaku_pol, x?.title_pol].join('|')
+check('原文没了仍保留旧分（极性冻结）', polOf(after) === polOf(before), `${polOf(before)} → ${polOf(after)}`)
 check('保留被计入 kept', r2.kept >= 1, String(r2.kept))
 
 // ④ 全局任务锁：同一时刻只跑一个写任务
@@ -61,6 +62,30 @@ check('标尺已落库', Array.isArray(knots) && knots.length === 65, String(kno
 const again = await m.scoreStore(store, { mode: 'force' })
 const knots2 = store.getConfig().arousalKnots
 check('重打分不会改动标尺', JSON.stringify(knots) === JSON.stringify(knots2), `scored ${again.scored}`)
+
+// ⑥ 输入没变就不再送打分（中性零分记录也不会被反复重算）
+const r3 = await m.scoreStore(store, { mode: 'force' })
+const r4 = await m.scoreStore(store)
+check('增量不重算没变的记录', r4.scored === 0, String(r4.scored))
+
+// ⑦ 补到字幕后，那条记录会被重算
+store.upsertVideo({ bvid: 'BVlate', mid: '3', uname: 'w', title: 't', pubdate: '2026-12-07T11:00:00+08:00', view: 800, like_n: 8, coin: 1, fav: 1, reply: 1, danmaku: 1 })
+await m.scoreStore(store)                       // 先按标题打一次
+const s1 = store.db.prepare("SELECT * FROM scores WHERE bvid='BVlate'").get()
+check('先记下标题版的指纹', !!s1?.text_sig, s1?.text_sig)
+store.upsertText({ bvid: 'BVlate', subtitle: '突破新高，加仓干', subState: 'ok' })
+const r5 = await m.scoreStore(store)
+const s2 = store.db.prepare("SELECT * FROM scores WHERE bvid='BVlate'").get()
+check('字幕到了就重算', r5.scored === 1 && s2.subtitle_pol !== 0, `${s2.subtitle_pol}`)
+check('指纹随之更新', s2.text_sig !== s1.text_sig)
+
+// ⑧ 只补回一路文本时，其他路的旧分不被 0 覆盖
+store.db.prepare("UPDATE texts SET subtitle='' WHERE bvid='BVlate'").run()
+store.upsertText({ bvid: 'BVlate', subtitle: '', subState: 'fail', comments: ['冲啊，利好，满仓'], cmState: 'ok' })
+await m.scoreStore(store, { mode: 'force' })
+const s3 = store.db.prepare("SELECT * FROM scores WHERE bvid='BVlate'").get()
+check('字幕没了但旧字幕极性保留', s3.subtitle_pol === s2.subtitle_pol, `${s2.subtitle_pol} → ${s3.subtitle_pol}`)
+check('新来的评论算进去了', s3.comment_pol !== 0, String(s3.comment_pol))
 
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)

@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.25'
+const VERSION = '0.7.26'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -103,6 +103,13 @@ function cnDayOf(input) {
 function cnToday() {
   return cnDayOf(Date.now())
 }
+/** 东八区的 HH:MM（定时档位按中国时间算，跟宿主机时区无关） */
+function cnHhmm(date) {
+  const d = date instanceof Date ? date : new Date(date)
+  if (Number.isNaN(d.getTime())) return ''
+  const t = new Date(d.getTime() + CN_OFFSET)
+  return `${String(t.getUTCHours()).padStart(2, '0')}:${String(t.getUTCMinutes()).padStart(2, '0')}`
+}
 
 /**
  * 全库唯一的写任务锁。
@@ -113,13 +120,17 @@ const TASK = { name: '', since: 0 }
 export function taskRunning() {
   return TASK.name
 }
+const TASK_LABELS = {
+  refresh: '刷新', backfill: '回溯', 'backfill-new': '补新 UP', refetch: '重新采集',
+  rescore: '重打分', cleanup: '清理', prune: '清理旧数据', redraw: '重绘', calibrate: '标定',
+  'refill-text': '补字幕', purge: '清演示数据',
+}
+export function busyPayload() {
+  const label = TASK_LABELS[TASK.name] || TASK.name
+  return { ...LAST, ok: false, busy: true, running: TASK.name, error: `${label}正在跑，等它完了再来` }
+}
 export async function withTask(name, fn) {
-  if (TASK.name) {
-    const name = { refresh: '刷新', backfill: '回溯', 'backfill-new': '补新 UP', refetch: '重新采集',
-      rescore: '重打分', cleanup: '清理', prune: '清理旧数据', redraw: '重绘', calibrate: '标定',
-      'refill-text': '补字幕' }[TASK.name] || TASK.name
-    return { ...LAST, ok: false, busy: true, running: TASK.name, error: `${name}正在跑，等它完了再来` }
-  }
+  if (TASK.name) return busyPayload()
   TASK.name = name
   TASK.since = Date.now()
   try {
@@ -128,6 +139,25 @@ export async function withTask(name, fn) {
     TASK.name = ''
     TASK.since = 0
   }
+}
+
+/**
+ * 打分输入的指纹：标题 + 字幕 + 评论 + 弹幕。
+ * 用来判断「这份分数是按什么文本算出来的」——输入没变就不再送模型，
+ * 输入变了（比如字幕后来补到）就重算。老库没有指纹，视为「冻结」，不动。
+ */
+function textSig(title, t) {
+  const sub = String(t?.subtitle || '')
+  const cm = asList(t?.comments)
+  const dm = asList(t?.danmaku)
+  const raw = [
+    String(title || ''), sub.length, sub.slice(0, 160),
+    cm.length, cm.join('').slice(0, 160),
+    dm.length,
+  ].join('\u0001')
+  let h = 0
+  for (let i = 0; i < raw.length; i += 1) h = (h * 31 + raw.charCodeAt(i)) | 0
+  return `${raw.length}:${(h >>> 0).toString(36)}`
 }
 
 /** 评论/弹幕在 SQLite 里是 JSON 字符串、JSON 模式里是数组，读的时候统一 */
@@ -158,7 +188,7 @@ CREATE TABLE IF NOT EXISTS texts (
 );
 CREATE TABLE IF NOT EXISTS scores (
   bvid TEXT PRIMARY KEY, subtitle_pol REAL, comment_pol REAL, danmaku_pol REAL,
-  title_pol REAL, arousal REAL, model TEXT
+  title_pol REAL, arousal REAL, model TEXT, text_sig TEXT
 );
 CREATE TABLE IF NOT EXISTS daily_index (
   day TEXT PRIMARY KEY, value REAL, intensity REAL, direction REAL,
@@ -181,7 +211,9 @@ export class Store {
     this.data = readJsonSafely(this.jsonPath, {
       videos: {}, texts: {}, scores: {}, daily_index: {}, prices: {}, config: {},
     })
-    if (DatabaseSync) {
+    // 可以用 BILI_VIX_STORAGE=json 强制走 JSON 降级路径（测试 / 排查用）
+    const forceJson = process.env.BILI_VIX_STORAGE === 'json'
+    if (DatabaseSync && !forceJson) {
       try {
         this.db = new DatabaseSync(DB_PATH)
         this.db.exec('PRAGMA journal_mode = WAL;')
@@ -197,6 +229,7 @@ export class Store {
           'ALTER TABLE texts ADD COLUMN sub_state TEXT',
           'ALTER TABLE texts ADD COLUMN cm_state TEXT',
           'ALTER TABLE texts ADD COLUMN fetched_at TEXT',
+          'ALTER TABLE scores ADD COLUMN text_sig TEXT',
         ]) { try { this.db.exec(ddl) } catch { /* 已有该列 */ } }
         // 老数据的 day 从 pubdate 回填（按东八区，不是 UTC）
         try {
@@ -359,16 +392,26 @@ export class Store {
   upsertScore(s) {
     if (this.mode === 'sqlite') {
       this.db.prepare(`
-        INSERT INTO scores(bvid,subtitle_pol,comment_pol,danmaku_pol,title_pol,arousal,model)
-        VALUES(?,?,?,?,?,?,?)
+        INSERT INTO scores(bvid,subtitle_pol,comment_pol,danmaku_pol,title_pol,arousal,model,text_sig)
+        VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(bvid) DO UPDATE SET
           subtitle_pol=excluded.subtitle_pol, comment_pol=excluded.comment_pol,
           danmaku_pol=excluded.danmaku_pol, title_pol=excluded.title_pol,
-          arousal=excluded.arousal, model=excluded.model
-      `).run(s.bvid, s.subtitle_pol, s.comment_pol, s.danmaku_pol, s.title_pol, s.arousal, s.model ?? '')
+          arousal=excluded.arousal, model=excluded.model, text_sig=excluded.text_sig
+      `).run(s.bvid, s.subtitle_pol, s.comment_pol, s.danmaku_pol, s.title_pol, s.arousal,
+        s.model ?? '', s.text_sig ?? '')
       return
     }
     this.data.scores[s.bvid] = s
+  }
+
+  /** 只改强度（互动分位），不动极性：换标尺时把老记录拉齐，避免同一天里混两把尺 */
+  updateArousal(bvid, arousal) {
+    if (this.mode === 'sqlite') {
+      this.db.prepare('UPDATE scores SET arousal=? WHERE bvid=?').run(arousal, bvid)
+      return
+    }
+    if (this.data.scores[bvid]) this.data.scores[bvid].arousal = arousal
   }
 
   upsertDay(d) {
@@ -390,7 +433,7 @@ export class Store {
   allVideosWithScore() {
     if (this.mode === 'sqlite') {
       return this.db.prepare(`
-        SELECT v.*, s.subtitle_pol, s.comment_pol, s.danmaku_pol, s.title_pol, s.arousal
+        SELECT v.*, s.subtitle_pol, s.comment_pol, s.danmaku_pol, s.title_pol, s.arousal, s.text_sig
         FROM videos v JOIN scores s ON s.bvid = v.bvid
       `).all()
     }
@@ -870,20 +913,32 @@ export async function scoreStore(store, { mode = 'pending' } = {}) {
     const t = textOf(bvid)
     return !!(String(t.subtitle || '').trim() || asList(t.comments).length || asList(t.danmaku).length)
   }
-  const scoredIds = new Set(known.map((v) => v.bvid))
+  const oldOf = new Map(known.map((v) => [v.bvid, v]))
+  // 输入指纹变了才算「该重算」：没有指纹的老记录一律冻结，不被顺手改掉
+  const staleOf = (v) => {
+    const t = textOf(v.bvid)
+    const sig = textSig(v.title, t)
+    return v.text_sig ? v.text_sig !== sig : false
+  }
 
-  // 待打分的三种来源：新视频；之前只有标题（四路极性全 0）但文本后来到了的；force 模式下有完整输入的
   const pick = new Map()
-  for (const v of pending) pick.set(v.bvid, v)
+  for (const v of pending) pick.set(v.bvid, v)      // 新视频总要打分
   for (const v of known) {
-    const titleOnly = !(v.subtitle_pol || v.comment_pol || v.danmaku_pol)
-    if (titleOnly && hasText(v.bvid)) pick.set(v.bvid, v)
+    if (!staleOf(v)) continue
+    // 文本变没了（被清理）不算「输入更新」，没有可判的东西，保持冻结
+    if (!hasText(v.bvid)) continue
+    pick.set(v.bvid, v)
   }
   let kept = 0
   if (mode === 'force') {
     for (const v of all) {
       // 原文已被清理、重抓也没拿到的，算不出可靠结果 → 保留旧分数，绝不退化成「只靠标题」
-      if (!hasText(v.bvid) && scoredIds.has(v.bvid)) { kept += 1; continue }
+      if (!hasText(v.bvid) && oldOf.has(v.bvid)) {
+        // 极性冻结，但强度按新标尺拉齐（同一把尺，才不会同一天里两种口径混着算）
+        if (knots.length) store.updateArousal(v.bvid, arousalOf(engagement(v), knots))
+        kept += 1
+        continue
+      }
       pick.set(v.bvid, v)
     }
   }
@@ -899,9 +954,13 @@ export async function scoreStore(store, { mode = 'pending' } = {}) {
     done += 1
     if (done % 25 === 0 || done === queue.length) log(`打分进度 ${done}/${queue.length}`)
     const t = textOf(v.bvid)
+    const subText = String(t.subtitle || '')
     const comments = asList(t.comments)
     const dm = asList(t.danmaku)
-    let subPol = polarity(t.subtitle || '')
+    const old = oldOf.get(v.bvid) || null
+    // 有字幕就正常判；没字幕时只允许「第一次打分」用标题兜底，已有旧分的不许被标题覆盖
+    const canJudge = !!subText.trim() || !old
+    let subPol = polarity(subText)
     let modelTag = 'lexicon-v1'
     const arousal = arousalOf(engagement(v), knots)
     const ctx = cfg.marketContext ? store.marketCtx(v.day || cnDayOf(v.pubdate)) : null
@@ -911,7 +970,7 @@ export async function scoreStore(store, { mode = 'pending' } = {}) {
         + '。注意：亢奋可能是看多、也可能是在骂跌，请结合语境判断方向。'
       : ''
 
-    if (useModel) {
+    if (useModel && canJudge) {
       const prompt = [
         '给这条 B站财经视频的情绪打分。',
         'polarity：-100（极度看空/恐慌）到 +100（极度看多/贪婪），0 为中性；',
@@ -929,14 +988,16 @@ export async function scoreStore(store, { mode = 'pending' } = {}) {
       }
     }
 
+    // 某一路这次没文本时保留上一版的这一路结果：只补回一路文本，不该把其他路复算不出的旧分抹成 0
     store.upsertScore({
       bvid: v.bvid,
-      subtitle_pol: applyMarketCtx(subPol, arousal, ctx),
-      comment_pol: listPolarity(comments),
-      danmaku_pol: listPolarity(dm),
+      subtitle_pol: canJudge ? applyMarketCtx(subPol, arousal, ctx) : (old?.subtitle_pol ?? 0),
+      comment_pol: comments.length ? listPolarity(comments) : (old?.comment_pol ?? 0),
+      danmaku_pol: dm.length ? listPolarity(dm) : (old?.danmaku_pol ?? 0),
       title_pol: polarity(v.title || ''),
       arousal,
       model: modelTag,
+      text_sig: textSig(v.title, t),
     })
   }
   store.flush()
@@ -1542,9 +1603,11 @@ export async function refresh(store, { demo = false } = {}) {
     let cleaned = { removed: 0 }
     if (cfg.autoCleanup) cleaned = store.cleanup(Number(cfg.keepRawDays) || 7)
     const counts = store.counts()
+    // 一个 UP 都没采到、还全是错误 → 这轮等于没跑成，交给定时器重试，别记成「已完成」
+    const allFailed = hasUps && !stats.added && !stats.kept && stats.errors.length > 0
     LAST = {
       at: new Date().toISOString(),
-      ok: true,
+      ok: !allFailed,
       message: demo || !hasUps
         ? '演示数据'
         : `新增 ${stats.added} · 保留 ${stats.kept} · 丢弃 ${stats.removed}`
@@ -1829,7 +1892,7 @@ export function dueSlot(cfg, now) {
   const times = (Array.isArray(cfg.refreshTimes) ? cfg.refreshTimes : ['09:30', '21:30'])
     .filter((t) => /^\d{1,2}:\d{2}$/.test(t))
     .sort()
-  const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+  const hhmm = cnHhmm(now)
   let due = ''
   for (const t of times) if (t <= hhmm) due = t
   return due
@@ -1837,7 +1900,7 @@ export function dueSlot(cfg, now) {
 
 function dueSlots(cfg, now) {
   const times = Array.isArray(cfg.refreshTimes) ? cfg.refreshTimes : ['09:30', '21:30']
-  const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+  const hhmm = cnHhmm(now)
   return times.filter((t) => t === hhmm)
 }
 
@@ -2017,10 +2080,13 @@ export function mountRoutes(ctx) {
           }
 
           if (req.method === 'POST' && p === '/purge-demo') {
-            const removed = store.purgeDemo()
-            const days = aggregateStore(store)
-            log(`手动清演示数据：${removed} 条`)
-            return send(res, 200, { ok: true, removed, days, state: stateOf(store) })
+            const r = await withTask('purge', async () => {
+              const removed = store.purgeDemo()
+              const days = aggregateStore(store)
+              log(`手动清演示数据：${removed} 条`)
+              return { ok: true, removed, days }
+            })
+            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/cleanup') {
@@ -2031,6 +2097,7 @@ export function mountRoutes(ctx) {
           }
 
           if (req.method === 'POST' && p === '/reload') {
+            if (taskRunning()) return send(res, 409, busyPayload())
             try {
               const old = INSTANCE
               // 先拆旧路由再挂新路由，否则会撞 duplicate exact route
@@ -2119,13 +2186,14 @@ export function mountRoutes(ctx) {
     const timer = startTimer(store)
 
     if (store.counts().days === 0) {
-      refresh(store, { demo: true }).catch((err) => log('首启演示数据失败：' + (err?.message ?? err)))
+      withTask('refresh', () => refresh(store, { demo: true }))
+        .catch((err) => log('首启演示数据失败：' + (err?.message ?? err)))
     }
 
     log(`已挂载：dir=${STATE_DIR} storage=${store.mode} v=${VERSION}`)
 
     let disposed = false
-    return {
+    const instance = {
       store,
       dispose() {
         if (disposed) return
@@ -2134,6 +2202,10 @@ export function mountRoutes(ctx) {
         for (const d of disposers) { try { d() } catch { /* 收摊 */ } }
       },
     }
+    // 认领「当前实例」：每次挂载都要把自己写进所属模块，热重载时才拆得到正确的那个。
+    // 少了这一句，重载出来的模块里 INSTANCE 还是 null，第二次重载就会先不拆旧、再注册一套新路由。
+    INSTANCE = instance
+    return instance
 }
 
 /** 模块热重载：换一份新模块实例，不重启 DSH */
