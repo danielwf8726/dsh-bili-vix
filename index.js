@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.27'
+const VERSION = '0.7.28'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -146,6 +146,7 @@ export async function withTask(name, fn) {
  * 用来判断「这份分数是按什么文本算出来的」——输入没变就不再送模型，
  * 输入变了（比如字幕后来补到）就重算。老库没有指纹，视为「冻结」，不动。
  */
+const SIG_VERSION = 'v2:'          // 指纹算法改了就换版本号：不认识的指纹一律当「没有」，避免误判成内容变了
 function textSig(title, t) {
   const raw = [
     String(title || ''),
@@ -159,7 +160,7 @@ function textSig(title, t) {
     h ^= raw.charCodeAt(i)
     h = Math.imul(h, 0x01000193)
   }
-  return `${raw.length}:${(h >>> 0).toString(36)}`
+  return `${SIG_VERSION}${raw.length}:${(h >>> 0).toString(36)}`
 }
 
 /** 评论/弹幕在 SQLite 里是 JSON 字符串、JSON 模式里是数组，读的时候统一 */
@@ -423,6 +424,28 @@ export class Store {
       return
     }
     this.data.scores[s.bvid] = s
+  }
+
+  /**
+   * 只更新字幕（补字幕专用）：不碰评论/弹幕内容和 cm_empty 计数，
+   * 否则「把旧评论原样回写」会被保存层当成又一次成功空采集。
+   */
+  setSubtitle(bvid, subtitle, state = 'ok') {
+    const now = new Date().toISOString()
+    if (this.mode === 'sqlite') {
+      const old = this.db.prepare('SELECT subtitle FROM texts WHERE bvid=?').get(bvid)
+      const text = state === 'ok' ? subtitle : (old?.subtitle ?? '')
+      if (old) {
+        this.db.prepare('UPDATE texts SET subtitle=?, sub_state=?, fetched_at=? WHERE bvid=?')
+          .run(text, state, now, bvid)
+      } else {
+        this.db.prepare(`INSERT INTO texts(bvid,subtitle,comments,danmaku,sub_state,cm_state,fetched_at,cm_empty)
+          VALUES(?,?,?,?,?,?,?,?)`).run(bvid, text, '[]', '[]', state, null, now, 0)
+      }
+      return
+    }
+    const t = this.data.texts[bvid] || { bvid, comments: [], danmaku: [], cmEmpty: 0 }
+    this.data.texts[bvid] = { ...t, subtitle: state === 'ok' ? subtitle : (t.subtitle ?? ''), subState: state }
   }
 
   /** 只改强度（互动分位），不动极性：换标尺时把老记录拉齐，避免同一天里混两把尺 */
@@ -936,9 +959,10 @@ export async function scoreStore(store, { mode = 'pending', only = null } = {}) 
   const oldOf = new Map(known.map((v) => [v.bvid, v]))
   // 输入指纹变了才算「该重算」：没有指纹的老记录一律冻结，不被顺手改掉
   const staleOf = (v) => {
-    const t = textOf(v.bvid)
-    const sig = textSig(v.title, t)
-    return v.text_sig ? v.text_sig !== sig : false
+    const sig = String(v.text_sig || '')
+    // 没有指纹、或指纹是别的版本算的：一律冻结，绝不因为「算法变了」去重算老记录
+    if (!sig.startsWith(SIG_VERSION)) return false
+    return sig !== textSig(v.title, textOf(v.bvid))
   }
 
   const pick = new Map()
@@ -1822,20 +1846,12 @@ export async function refillText(store, { limit = 80 } = {}) {
         if (subtitle) transcribed += 1
       }
       if (subtitle) {
-        const old = store.textsOf(bvid) || {}
-        store.upsertText({
-          bvid,
-          subtitle,
-          subState: 'ok',
-          comments: asList(old.comments),
-          cmState: old.cm_state || old.cmState || 'none',
-          danmaku: asList(old.danmaku),
-        })
+        store.setSubtitle(bvid, subtitle, 'ok')
         filled += 1
         filledIds.push(bvid)
       } else {
-        // 这次没拿到：只记失败状态，已有文本原样保留（upsertText 里空值不覆盖）
-        store.upsertText({ bvid, subtitle: '', subState: 'fail' })
+        // 这次没拿到：只记失败状态，已有字幕原样保留（setSubtitle 不带内容就不覆盖）
+        store.setSubtitle(bvid, '', 'fail')
       }
     } catch (err) {
       errors.push(`${bvid}: ${err?.message ?? err}`)

@@ -128,5 +128,21 @@ check('连续两次空评论才归零', c2.comment_pol === 0 && rC.scored >= 1, 
 const rOnly = await m.scoreStore(store, { only: ['BVcm'] })
 check('定向重算只算指定的', rOnly.scored === 1, String(rOnly.scored))
 
+// ⑬ 旧版指纹（没有版本前缀）不触发重算——算法升级不等于内容变了
+store.db.prepare("UPDATE scores SET text_sig='9:10ljseb' WHERE bvid='BVcm'").run()
+const rOld = await m.scoreStore(store)
+check('旧格式指纹不重算', rOld.scored === 0, String(rOld.scored))
+
+// ⑭ 补字幕只写字幕：不推进「空评论确认次数」、不改 cm_state
+store.db.prepare("UPDATE texts SET cm_empty=1, cm_state='ok', comments='[]' WHERE bvid='BVcm'").run()
+store.setSubtitle('BVcm', '补到的字幕正文', 'ok')
+const tx2 = store.db.prepare("SELECT subtitle,cm_empty,cm_state,comments FROM texts WHERE bvid='BVcm'").get()
+check('补字幕不动空评论计数', Number(tx2.cm_empty) === 1, String(tx2.cm_empty))
+check('补字幕不把状态改成成功采集', tx2.cm_state === 'ok' && tx2.comments === '[]', `${tx2.cm_state}/${tx2.comments}`)
+check('字幕真的写进去了', tx2.subtitle === '补到的字幕正文', tx2.subtitle)
+const tx3 = store.textsOf('BVcm')
+store.setSubtitle('BVcm', '', 'fail')
+check('失败时不覆盖已有字幕', (store.textsOf('BVcm').subtitle || '') === '补到的字幕正文', store.textsOf('BVcm').subtitle)
+
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)
