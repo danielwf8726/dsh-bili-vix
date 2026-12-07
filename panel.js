@@ -1024,20 +1024,37 @@
     } catch (e) { msg.textContent = '重打分失败：' + e.message } finally { setBusy(false) }
   })
 
+  // 首次加载：路由可能比面板晚挂上，快速重试几次，别让用户干等下一轮轮询
   ;(async () => {
-    try {
-      state = await api('/state')
-      if (!state || !state.config) throw new Error(state?.error || '返回格式不对')
-      render()
-      if (state.version && verLess(state.version, PANEL_MIN_SERVER)) {
-        footL.textContent = `服务端 ${state.version} 旧于面板，请完全退出 DSH 重开（新按钮会 404）`
-        badge.textContent = '待重启'
-        badge.style.color = '#e08b3a'
+    const TRIES = 8
+    let lastErr = null
+    for (let i = 0; i < TRIES; i++) {
+      try {
+        const s = await api('/state')
+        if (!s || !s.config) throw new Error(s?.error || '返回格式不对')
+        state = s
+        render()
+        if (state.version && verLess(state.version, PANEL_MIN_SERVER)) {
+          footL.textContent = `服务端 ${state.version} 旧于面板，请完全退出 DSH 重开（新按钮会 404）`
+          badge.textContent = '待重启'
+          badge.style.color = '#e08b3a'
+        }
+        await syncBusy()
+        return
+      } catch (err) {
+        lastErr = err
+        value.textContent = '--'
+        badge.textContent = '连接中'
+        badge.style.color = '#8fa2c4'
+        footL.textContent = `正在连接（${i + 1}/${TRIES}）…`
+        if (i < TRIES - 1) await new Promise((r) => setTimeout(r, 600 + i * 500))
       }
-      await syncBusy()
-    } catch (err) { offline('初始化失败：' + (err?.message || err)) }
+    }
+    badge.textContent = '未连接'
+    badge.style.color = '#e08b3a'
+    footL.textContent = '加载失败：' + (lastErr?.message || lastErr)
   })()
   setInterval(async () => {
     try { state = await api('/state'); render() } catch { /* 忽略 */ }
-  }, 60000)
+  }, 15000)
 })()
