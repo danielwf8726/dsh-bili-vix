@@ -225,6 +225,7 @@ node tests/migration.mjs      # 老库升级 / JSON 备份导回
 node tests/schedule.mjs       # 定时补跑语义
 node tests/purge_demo.mjs     # 演示数据清理
 node tests/up_weight.mjs      # UP 权重只影响重绘
+node tests/consistency.mjs    # 时区归属日 / 重打分留旧分 / 抓取失败不覆盖 / 任务锁 / 固定强度标尺
 
 # 本地预览 UI（不启动 DSH）
 node tests/preview.mjs 8799
@@ -281,6 +282,9 @@ dsh-bili-vix/
 - 弹幕极性通道已留字段，采集端暂未开
 - 自动标定用沪深300，标的是别的指数时只能参考
 - 冷启动需要 20 天以上数据，早期分档波动大
+- 「重打分」只重算输入完整的记录：原文已被清理、重抓也没拿到的，会保留旧分数，不会退化成只看标题
+- 采集 / 打分 / 合成 / 清理 同一时刻只跑一个（全局任务锁），撞上了会提示「XX 正在跑」
+- 互动强度标尺固定成 65 个分位点存在 config 里，增量与全量用同一把尺；升级后建议点一次「重打分」把老记录统一到新标尺
 
 ---
 

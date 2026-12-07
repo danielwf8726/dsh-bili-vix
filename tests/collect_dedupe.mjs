@@ -12,6 +12,7 @@
  * 断言：库里 3 条且为 b02/b03/b05；第 2 轮只多出 1 次字幕请求。
  */
 import fs from 'node:fs'
+import { mockDay } from './_dates.mjs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -40,7 +41,7 @@ const countSubtitleCalls = () =>
 const store = new Store()
 store.setConfig({ ups: [{ uid: '999', name: 'mockUP', weight: 1 }], maxPerDay: 3 })
 
-const day = '2026-11-27'
+const day = mockDay()
 const ids = (s) => s.allVideosWithScore
   .call(s) // 仅占位，避免误用
 const dayRows = () => (store.mode === 'sqlite'

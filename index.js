@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.24'
+const VERSION = '0.7.25'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -89,6 +89,53 @@ function readJsonSafely(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return fallback }
 }
 
+/**
+ * 业务日一律按东八区算。
+ * 之前的写法是 `new Date(x).toISOString().slice(0,10)`，那是 UTC 日期：
+ * 中国时间 00:00–08:00 发布的视频会被算到前一天，跨零点的定时档也会串天。
+ */
+const CN_OFFSET = 8 * 3600e3
+function cnDayOf(input) {
+  const d = input instanceof Date ? input : new Date(input)
+  if (Number.isNaN(d.getTime())) return ''
+  return new Date(d.getTime() + CN_OFFSET).toISOString().slice(0, 10)
+}
+function cnToday() {
+  return cnDayOf(Date.now())
+}
+
+/**
+ * 全库唯一的写任务锁。
+ * 采集 / 打分 / 合成 / 清理 / 重打分 任意两个交错跑，都会把「视频已入库但文本没到」
+ * 的中间态拿去打分，所以这些入口全部走这把锁，同一时刻只允许一个。
+ */
+const TASK = { name: '', since: 0 }
+export function taskRunning() {
+  return TASK.name
+}
+export async function withTask(name, fn) {
+  if (TASK.name) {
+    const name = { refresh: '刷新', backfill: '回溯', 'backfill-new': '补新 UP', refetch: '重新采集',
+      rescore: '重打分', cleanup: '清理', prune: '清理旧数据', redraw: '重绘', calibrate: '标定',
+      'refill-text': '补字幕' }[TASK.name] || TASK.name
+    return { ...LAST, ok: false, busy: true, running: TASK.name, error: `${name}正在跑，等它完了再来` }
+  }
+  TASK.name = name
+  TASK.since = Date.now()
+  try {
+    return await fn()
+  } finally {
+    TASK.name = ''
+    TASK.since = 0
+  }
+}
+
+/** 评论/弹幕在 SQLite 里是 JSON 字符串、JSON 模式里是数组，读的时候统一 */
+function asList(raw) {
+  if (Array.isArray(raw)) return raw.filter(Boolean)
+  return safeParse(raw)
+}
+
 let LLM = null          // ctx.llm（可选服务，取不到就只用词典法）
 let LLM_ERR = ''
 
@@ -106,7 +153,8 @@ CREATE TABLE IF NOT EXISTS videos (
   view INTEGER, like_n INTEGER, coin INTEGER, fav INTEGER, reply INTEGER, danmaku INTEGER
 );
 CREATE TABLE IF NOT EXISTS texts (
-  bvid TEXT PRIMARY KEY, subtitle TEXT, comments TEXT, danmaku TEXT
+  bvid TEXT PRIMARY KEY, subtitle TEXT, comments TEXT, danmaku TEXT,
+  sub_state TEXT, cm_state TEXT, fetched_at TEXT
 );
 CREATE TABLE IF NOT EXISTS scores (
   bvid TEXT PRIMARY KEY, subtitle_pol REAL, comment_pol REAL, danmaku_pol REAL,
@@ -146,16 +194,26 @@ export class Store {
           'ALTER TABLE prices ADD COLUMN open REAL',
           'ALTER TABLE prices ADD COLUMN high REAL',
           'ALTER TABLE prices ADD COLUMN low REAL',
+          'ALTER TABLE texts ADD COLUMN sub_state TEXT',
+          'ALTER TABLE texts ADD COLUMN cm_state TEXT',
+          'ALTER TABLE texts ADD COLUMN fetched_at TEXT',
         ]) { try { this.db.exec(ddl) } catch { /* 已有该列 */ } }
-        // 老数据的 day 从 pubdate 回填
+        // 老数据的 day 从 pubdate 回填（按东八区，不是 UTC）
         try {
-          this.db.exec("UPDATE videos SET day = substr(pubdate,1,10) WHERE day IS NULL OR day = ''")
+          const fix = this.db.prepare("SELECT bvid, pubdate FROM videos WHERE day IS NULL OR day = ''").all()
+          const upd = this.db.prepare('UPDATE videos SET day=? WHERE bvid=?')
+          for (const r of fix) {
+            const d = cnDayOf(r.pubdate)
+            if (d) upd.run(d, r.bvid)
+          }
         } catch (err) {
           logErr('迁移 day 列失败：' + (err?.message ?? err))
         }
         // 索引最后建：老库缺列时先补列，否则 CREATE INDEX 会整段失败
         try { this.db.exec(INDEXES) } catch (err) { logErr('建索引失败：' + (err?.message ?? err)) }
         this.mode = 'sqlite'
+        // 一次性修正历史数据的时区偏移：早期版本用 UTC 截日期，东八区凌晨发布的视频落到了前一天
+        try { this.migrateDayTz() } catch (err) { logErr('修正 day 时区失败：' + (err?.message ?? err)) }
       } catch (err) {
         log('SQLite 打开失败，降级 JSON：' + (err?.message ?? err))
       }
@@ -168,6 +226,26 @@ export class Store {
       }
     }
     log(`存储模式=${this.mode} dir=${STATE_DIR}`)
+  }
+
+  /**
+   * 一次性修正历史 day：早期版本按 UTC 截日期，东八区 00:00–08:00 发布的视频落到前一天。
+   * 用 pubdate 重算成东八区日期，再按交易日历顺延，只跑一次。
+   */
+  migrateDayTz() {
+    if (this.mode !== 'sqlite') return 0
+    if (this.db.prepare("SELECT value FROM config WHERE key='dayTzV2'").get()) return 0
+    const cal = new Set(this.db.prepare('SELECT day FROM calendar WHERE trading=1').all().map((r) => r.day))
+    const rows = this.db.prepare('SELECT bvid, pubdate, day FROM videos').all()
+    const upd = this.db.prepare('UPDATE videos SET day=? WHERE bvid=?')
+    let fixed = 0
+    for (const r of rows) {
+      const want = nextTradingDay(cnDayOf(r.pubdate), cal)
+      if (want && want !== r.day) { upd.run(want, r.bvid); fixed += 1 }
+    }
+    this.db.prepare("INSERT INTO config(key,value) VALUES('dayTzV2','true') ON CONFLICT(key) DO UPDATE SET value='true'").run()
+    if (fixed) log(`修正视频归属日（东八区）：${fixed} 条`)
+    return fixed
   }
 
   getConfig() {
@@ -204,7 +282,7 @@ export class Store {
   }
 
   upsertVideo(v) {
-    const day = v.day || String(v.pubdate || '').slice(0, 10)
+    const day = v.day || cnDayOf(v.pubdate || '')
     if (this.mode === 'sqlite') {
       this.db.prepare(`
         INSERT INTO videos(bvid,mid,uname,title,pubdate,day,view,like_n,coin,fav,reply,danmaku)
@@ -242,15 +320,35 @@ export class Store {
   }
 
   upsertText(t) {
+    const subState = t.subState || (String(t.subtitle ?? '').trim() ? 'ok' : 'none')
+    const cmState = t.cmState || (asList(t.comments).length ? 'ok' : 'none')
     if (this.mode === 'sqlite') {
+      const old = this.db.prepare('SELECT * FROM texts WHERE bvid=?').get(t.bvid) || {}
+      // 空值永不覆盖已有内容：抓取失败/这次没拿到，不该把上次的好数据抹掉
+      const subtitle = String(t.subtitle ?? '').trim() ? t.subtitle : (old.subtitle ?? '')
+      const newCm = Array.isArray(t.comments) ? t.comments : []
+      const comments = newCm.length ? newCm : asList(old.comments)
+      const newDm = Array.isArray(t.danmaku) ? t.danmaku : []
+      const danmaku = newDm.length ? newDm : asList(old.danmaku)
       this.db.prepare(`
-        INSERT INTO texts(bvid,subtitle,comments,danmaku) VALUES(?,?,?,?)
+        INSERT INTO texts(bvid,subtitle,comments,danmaku,sub_state,cm_state,fetched_at)
+        VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(bvid) DO UPDATE SET
-          subtitle=excluded.subtitle, comments=excluded.comments, danmaku=excluded.danmaku
-      `).run(t.bvid, t.subtitle ?? '', JSON.stringify(t.comments ?? []), JSON.stringify(t.danmaku ?? []))
+          subtitle=excluded.subtitle, comments=excluded.comments, danmaku=excluded.danmaku,
+          sub_state=excluded.sub_state, cm_state=excluded.cm_state, fetched_at=excluded.fetched_at
+      `).run(t.bvid, subtitle, JSON.stringify(comments), JSON.stringify(danmaku),
+        subState, cmState, new Date().toISOString())
       return
     }
-    this.data.texts[t.bvid] = t
+    const old = this.data.texts[t.bvid] || {}
+    this.data.texts[t.bvid] = {
+      bvid: t.bvid,
+      subtitle: String(t.subtitle ?? '').trim() ? t.subtitle : (old.subtitle ?? ''),
+      comments: asList(t.comments).length ? t.comments : asList(old.comments),
+      danmaku: asList(t.danmaku).length ? t.danmaku : asList(old.danmaku),
+      subState,
+      cmState,
+    }
   }
 
   textsOf(bvid) {
@@ -439,7 +537,7 @@ export class Store {
     let nV = 0
     let nT = 0
     for (const v of Object.values(backup.videos || {})) {
-      this.upsertVideo({ ...v, day: v.day || String(v.pubdate || '').slice(0, 10) })
+      this.upsertVideo({ ...v, day: v.day || cnDayOf(v.pubdate || '') })
       nV += 1
     }
     for (const t of Object.values(backup.texts || {})) { this.upsertText(t); nT += 1 }
@@ -460,7 +558,35 @@ export class Store {
   /** 按「每 UP 每天只留最新 X 条」收缩历史数据 */
   trimPerDay(maxPerDay) {
     const cap = Math.max(1, Number(maxPerDay) || 1)
-    if (this.mode !== 'sqlite') return 0
+    if (this.mode !== 'sqlite') {
+      // JSON 降级模式也得照做，否则换个环境保留的数据量就变了
+      const groups = new Map()
+      for (const v of Object.values(this.data.videos)) {
+        const k = `${v.mid}|${v.day}`
+        if (!groups.has(k)) groups.set(k, [])
+        groups.get(k).push(v)
+      }
+      let removed = 0
+      for (const list of groups.values()) {
+        list.sort((a, b) => String(b.pubdate).localeCompare(String(a.pubdate)))
+        for (const v of list.slice(cap)) {
+          delete this.data.videos[v.bvid]
+          delete this.data.texts[v.bvid]
+          delete this.data.scores[v.bvid]
+          removed += 1
+        }
+      }
+      if (removed) {
+        const alive = new Set(Object.keys(this.data.videos))
+        for (const d of Object.keys(this.data.daily_index || {})) {
+          if (!Object.values(this.data.videos).some((v) => v.day === d)) delete this.data.daily_index[d]
+        }
+        for (const b of Object.keys(this.data.texts || {})) if (!alive.has(b)) delete this.data.texts[b]
+        for (const b of Object.keys(this.data.scores || {})) if (!alive.has(b)) delete this.data.scores[b]
+        this.flush()
+      }
+      return removed
+    }
     const before = this.db.prepare('SELECT COUNT(*) c FROM videos').get().c
     this.db.prepare(`
       DELETE FROM videos WHERE rowid NOT IN (
@@ -532,7 +658,7 @@ export class Store {
 
   /** 清理过程数据：已打分的旧视频，删掉字幕/评论原文（分数与指数保留） */
   cleanup(keepRawDays = 7) {
-    const cutoff = new Date(Date.now() - Math.max(0, keepRawDays) * 86400e3).toISOString().slice(0, 10)
+    const cutoff = cnDayOf(Date.now() - Math.max(0, keepRawDays) * 86400e3)
     let removed = 0
     if (this.mode === 'sqlite') {
       const before = this.db.prepare('SELECT COUNT(*) c FROM texts').get().c
@@ -596,26 +722,56 @@ function listPolarity(items, cap = 200) {
   return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 100) / 100
 }
 
-function percentile(values) {
-  const n = values.length
-  if (!n) return []
-  if (n === 1) return [50]
-  const order = values.map((v, i) => [v, i]).sort((a, b) => a[0] - b[0])
-  const rank = new Array(n)
-  let i = 0
-  while (i < n) {
-    let j = i
-    while (j + 1 < n && order[j + 1][0] === order[i][0]) j += 1
-    const avg = (i + j) / 2
-    for (let k = i; k <= j; k += 1) rank[order[k][1]] = avg
-    i = j + 1
-  }
-  return rank.map((r) => Math.round((100 * r / (n - 1)) * 100) / 100)
-}
-
 function engagement(v) {
   const view = Math.max(Number(v.view) || 1, 1)
   return ((v.like_n || 0) + 2 * (v.coin || 0) + (v.fav || 0) + 2 * (v.reply || 0) + (v.danmaku || 0)) / view
+}
+
+/**
+ * 互动强度的标尺必须是「固定」的，否则同一批数据会随着库里视频变多而漂移：
+ * 增量打分只算新视频、全量重打分却按全库分位算，两条路会得到不同的历史曲线。
+ * 所以把分位点固化成 65 个 knot 存进 config，之后所有打分都查这张表。
+ */
+const AROUSAL_KNOTS = 64
+function buildArousalKnots(values) {
+  const arr = values.filter((x) => Number.isFinite(x)).sort((a, b) => a - b)
+  if (arr.length < 2) return []
+  if (arr[arr.length - 1] === arr[0]) return []   // 全一样的分位没意义，交给 50 兜底
+  const knots = []
+  for (let i = 0; i <= AROUSAL_KNOTS; i += 1) {
+    const pos = (i / AROUSAL_KNOTS) * (arr.length - 1)
+    const lo = Math.floor(pos)
+    const hi = Math.min(arr.length - 1, lo + 1)
+    knots.push(arr[lo] + (arr[hi] - arr[lo]) * (pos - lo))
+  }
+  return knots
+}
+function arousalOf(x, knots) {
+  const n = (knots?.length || 0) - 1
+  if (!(n > 0) || !Number.isFinite(x)) return 50
+  if (knots[0] === knots[n]) return 50             // 样本毫无差异时取中位，别一律打 0
+  if (x <= knots[0]) return 0
+  if (x >= knots[n]) return 100
+  let lo = 0
+  let hi = n
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1
+    if (knots[mid] <= x) lo = mid
+    else hi = mid
+  }
+  const span = knots[hi] - knots[lo]
+  const frac = span > 0 ? (x - knots[lo]) / span : 0
+  return Math.round(((lo + frac) / n) * 10000) / 100
+}
+/** 取（必要时建一次）固定标尺 */
+function ensureArousalKnots(store, cfg, all) {
+  const saved = cfg.arousalKnots
+  if (Array.isArray(saved) && saved.length >= 2) return saved
+  const knots = buildArousalKnots(all.map(engagement))
+  if (!knots.length) return []
+  store.setConfig({ arousalKnots: knots, arousalKnotsAt: new Date().toISOString(), arousalKnotsN: all.length })
+  log(`互动强度标尺已固定：${all.length} 条样本 / ${knots.length} 个分位点`)
+  return knots
 }
 
 function safeParse(raw) {
@@ -700,34 +856,55 @@ export function applyMarketCtx(pol, arousal, ctx) {
   return Math.round(Math.max(-100, Math.min(100, mixed)) * 100) / 100
 }
 
-export async function scoreStore(store) {
+export async function scoreStore(store, { mode = 'pending' } = {}) {
   const cfg = store.getConfig()
   const known = store.allVideosWithScore()
   const pending = store.pendingVideos()
   const all = [...known, ...pending]
-  if (!all.length) return 0
-  const ar = percentile(all.map(engagement))
-  const arMap = new Map(all.map((v, i) => [v.bvid, ar[i]]))
+  if (!all.length) return { scored: 0, modelHits: 0, useModel: false, kept: 0 }
+  const knots = ensureArousalKnots(store, cfg, all)
   const useModel = !!(cfg.useModel && cfg.modelProvider && cfg.modelId && LLM)
+
+  const textOf = (bvid) => store.textsOf(bvid) || {}
+  const hasText = (bvid) => {
+    const t = textOf(bvid)
+    return !!(String(t.subtitle || '').trim() || asList(t.comments).length || asList(t.danmaku).length)
+  }
+  const scoredIds = new Set(known.map((v) => v.bvid))
+
+  // 待打分的三种来源：新视频；之前只有标题（四路极性全 0）但文本后来到了的；force 模式下有完整输入的
+  const pick = new Map()
+  for (const v of pending) pick.set(v.bvid, v)
+  for (const v of known) {
+    const titleOnly = !(v.subtitle_pol || v.comment_pol || v.danmaku_pol)
+    if (titleOnly && hasText(v.bvid)) pick.set(v.bvid, v)
+  }
+  let kept = 0
+  if (mode === 'force') {
+    for (const v of all) {
+      // 原文已被清理、重抓也没拿到的，算不出可靠结果 → 保留旧分数，绝不退化成「只靠标题」
+      if (!hasText(v.bvid) && scoredIds.has(v.bvid)) { kept += 1; continue }
+      pick.set(v.bvid, v)
+    }
+  }
+  const queue = [...pick.values()]
+  if (useModel) queue.sort((a, b) => String(b.pubdate).localeCompare(String(a.pubdate)))
   let modelHits = 0
 
-  // 勾了用模型就全部走模型（不再有预算截断）；只有模型调用失败才回退词典
-  const queue = useModel
-    ? [...pending].sort((a, b) => String(b.pubdate).localeCompare(String(a.pubdate)))
-    : pending
-
-  log(`开始打分：待打 ${queue.length} 条（${useModel ? `模型 ${cfg.modelProvider}/${cfg.modelId}` : '词典法'}）`)
+  log(`开始打分：${mode === 'force' ? '全量' : '增量'} ${queue.length} 条`
+    + (kept ? `（保留旧分 ${kept} 条）` : '')
+    + `（${useModel ? `模型 ${cfg.modelProvider}/${cfg.modelId}` : '词典法'}）`)
   let done = 0
   for (const v of queue) {
     done += 1
     if (done % 25 === 0 || done === queue.length) log(`打分进度 ${done}/${queue.length}`)
-    const t = store.textsOf(v.bvid) || {}
-    const comments = t.comments ? safeParse(t.comments) : []
-    const dm = t.danmaku ? safeParse(t.danmaku) : []
+    const t = textOf(v.bvid)
+    const comments = asList(t.comments)
+    const dm = asList(t.danmaku)
     let subPol = polarity(t.subtitle || '')
     let modelTag = 'lexicon-v1'
-    const arousal = arMap.get(v.bvid) ?? 50
-    const ctx = cfg.marketContext ? store.marketCtx(v.day || String(v.pubdate || '').slice(0, 10)) : null
+    const arousal = arousalOf(engagement(v), knots)
+    const ctx = cfg.marketContext ? store.marketCtx(v.day || cnDayOf(v.pubdate)) : null
     const ctxLine = ctx && ctx.changePct != null
       ? `行情语境：沪深300当日 ${ctx.changePct >= 0 ? '+' : ''}${ctx.changePct.toFixed(2)}%`
         + (Number.isFinite(ctx.closePos) ? `，收盘位于当日区间 ${Math.round(ctx.closePos * 100)}% 位置` : '')
@@ -763,7 +940,7 @@ export async function scoreStore(store) {
     })
   }
   store.flush()
-  return { scored: pending.length, modelHits, useModel }
+  return { scored: queue.length, modelHits, useModel, kept }
 }
 
 // ─────────────────────────────────────────────────────────────── 合成
@@ -809,11 +986,11 @@ export function nextTradingDay(day, cal) {
 /** 往回数 N 个交易日，返回窗口起始日（日历不够时退回 N 个自然日） */
 export function tradingWindowStart(store, days) {
   const n = Math.max(1, Number(days) || 1)
-  const today = new Date().toLocaleDateString('sv-SE')
+  const today = cnToday()
   const cal = [...(store.tradingDays ? store.tradingDays() : [])].filter((d) => d <= today).sort()
   if (cal.length >= n) return cal[cal.length - n]
   if (cal.length) return cal[0]
-  return new Date(Date.now() - n * 86400e3).toISOString().slice(0, 10)
+  return cnDayOf(Date.now() - n * 86400e3)
 }
 
 export function aggregateStore(store) {
@@ -833,7 +1010,7 @@ export function aggregateStore(store) {
     // 删掉的 UP 留在库里的历史视频不参与聚合（演示数据不受此限，它本来就没在监听列表里）
     const midStr = String(r.mid)
     if (upSet.size && !upSet.has(midStr) && !midStr.startsWith('demo')) continue
-    const raw = r.day || String(r.pubdate || '').slice(0, 10)
+    const raw = r.day || cnDayOf(r.pubdate || '')
     const day = nextTradingDay(raw, cal)
     if (!day) continue
     if (!byDay.has(day)) byDay.set(day, new Map())
@@ -844,7 +1021,7 @@ export function aggregateStore(store) {
   }
 
   // 还没到的那一天不画（周末视频归到下个交易日，但那天没开盘就没指数）
-  const todayStr = new Date().toLocaleDateString('sv-SE')
+  const todayStr = cnToday()
   const days = [...byDay.keys()].filter((d) => d <= todayStr).sort()
   const totalUps = upSet.size || new Set(rows.map((r) => String(r.mid))).size || 1
   let n = 0
@@ -1029,7 +1206,7 @@ async function collectUp(store, up, cfg, stats, opts = {}) {
     if (!batch.length) break
     list.push(...batch)
     const oldest = batch.reduce((m, v) => (v.pubdate < m ? v.pubdate : m), batch[0].pubdate)
-    if (opts.sinceDay && oldest.slice(0, 10) <= opts.sinceDay) break
+    if (opts.sinceDay && cnDayOf(oldest) <= opts.sinceDay) break
     // 不按「返回数 < size」提前停：部分接口单页上限比请求的小，交给空页/日期截止/页数上限收口
   }
   list.sort((a, b) => String(b.pubdate).localeCompare(String(a.pubdate)))
@@ -1039,8 +1216,8 @@ async function collectUp(store, up, cfg, stats, opts = {}) {
   const byDay = new Map()
   for (const v of list) {
     // 回填时严格按截止日过滤：别把 2025 年的旧视频也拖进来
-    if (opts.sinceDay && v.pubdate.slice(0, 10) < opts.sinceDay) continue
-    const day = nextTradingDay(v.pubdate.slice(0, 10), cal)
+    if (opts.sinceDay && cnDayOf(v.pubdate) < opts.sinceDay) continue
+    const day = nextTradingDay(cnDayOf(v.pubdate), cal)
     if (!day) continue
     v.day = day
     if (!byDay.has(day)) byDay.set(day, [])
@@ -1077,6 +1254,8 @@ async function collectUp(store, up, cfg, stats, opts = {}) {
           runBili(['comment', 'list', v.bvid], 25000),
         ])
         let subtitle = extractSubtitle(sub)
+        // 请求失败 ≠ 真的没有字幕：状态分开记，失败时 upsertText 不会覆盖上次的好数据
+        let subState = sub.status === 'rejected' ? 'fail' : (subtitle ? 'ok' : 'none')
         // 没字幕：默认走一次语音转写（用 bili 已配好的引擎，不额外调模型）
         if (!subtitle && cfg.transcribeEnabled) {
           try {
@@ -1085,12 +1264,14 @@ async function collectUp(store, up, cfg, stats, opts = {}) {
               '--max-minutes', String(Number(cfg.transcribeMaxMinutes) || 20),
             ], 240000)
             subtitle = extractSubtitle({ status: 'fulfilled', value: tr })
-            if (subtitle) stats.transcribed = (stats.transcribed || 0) + 1
+            if (subtitle) { stats.transcribed = (stats.transcribed || 0) + 1; subState = 'ok' }
           } catch (err) {
+            if (subState !== 'fail') subState = 'fail'
             stats.errors.push(`转写 ${v.bvid}: ${err?.message ?? err}`)
           }
         }
-        store.upsertText({ bvid: v.bvid, subtitle, comments: extractComments(cm), danmaku: [] })
+        const cmState = cm.status === 'rejected' ? 'fail' : 'ok'
+        store.upsertText({ bvid: v.bvid, subtitle, subState, comments: extractComments(cm), cmState, danmaku: [] })
       } catch (err) {
         stats.errors.push(`${v.bvid}: ${err?.message ?? err}`)
       }
@@ -1173,10 +1354,10 @@ async function fetchCsi300(days) {
 /** 交易日历为空时顺手拉一次沪深300日线（失败就算了，退化按周末顺延） */
 export async function primeCalendar(store, days = 260) {
   try {
-    const cutoff = new Date(Date.now() - days * 86400e3).toISOString().slice(0, 10)
+    const cutoff = cnDayOf(Date.now() - days * 86400e3)
     const needOhlc = store.needsOhlc(cutoff)
     const calSet = store.tradingDays()
-    const today = new Date().toISOString().slice(0, 10)
+    const today = cnToday()
     const staleCal = calSet.size > 0 && [...calSet].reduce((m, d) => (d > m ? d : m), '') < today
     if (calSet.size > 0 && !needOhlc && !staleCal) return true
     await ensurePrices(store, days, { force: needOhlc || staleCal })
@@ -1190,7 +1371,7 @@ export async function primeCalendar(store, days = 260) {
 }
 
 async function ensurePrices(store, days, { force = false } = {}) {
-  const cutoff = new Date(Date.now() - days * 86400e3).toISOString().slice(0, 10)
+  const cutoff = cnDayOf(Date.now() - days * 86400e3)
   const have = store.prices(cutoff)
   if (!force && have.length >= Math.min(days * 0.9, 40)) return have
   const rows = await fetchCsi300(days + 10)
@@ -1397,7 +1578,7 @@ export async function backfill(store, days = null) {
   const ups = (cfg.ups || []).filter((u) => u && (u.uid || u.mid))
   if (!ups.length) return { ok: false, error: '先加至少一个 UP' }
   const n = Math.max(1, Math.min(365, Number(days || cfg.backfillDays || 90)))
-  const since = new Date(Date.now() - n * 86400e3).toISOString().slice(0, 10)
+  const since = cnDayOf(Date.now() - n * 86400e3)
   BACKFILL = { running: true, at: new Date().toISOString(), done: 0, total: ups.length, message: `回溯 ${n} 天…`, days: n, added: 0 }
   log(`开始补历史：回溯 ${n} 天，${ups.length} 个 UP`)
   try {
@@ -1501,9 +1682,8 @@ export async function refetchAll(store, { days = 7 } = {}) {
     },
   })
   BACKFILL.running = false
-  if (store.mode === 'sqlite') store.db.exec('DELETE FROM scores')
-  else store.data.scores = {}
-  const scored = await scoreStore(store)
+  // 不再整表删分数：只重算输入完整的，算不出来的保留旧分（见 scoreStore 的 force 分支）
+  const scored = await scoreStore(store, { mode: 'force' })
   const nDays = aggregateStore(store)
   const cleaned = cfg.autoCleanup ? store.cleanup(Number(cfg.keepRawDays) || 7) : { removed: 0 }
   LAST = {
@@ -1554,10 +1734,15 @@ export async function refillText(store, { limit = 80 } = {}) {
         store.upsertText({
           bvid,
           subtitle,
-          comments: old.comments ? safeParse(old.comments) : [],
-          danmaku: old.danmaku ? safeParse(old.danmaku) : [],
+          subState: 'ok',
+          comments: asList(old.comments),
+          cmState: old.cm_state || old.cmState || 'none',
+          danmaku: asList(old.danmaku),
         })
         filled += 1
+      } else {
+        // 这次没拿到：只记失败状态，已有文本原样保留（upsertText 里空值不覆盖）
+        store.upsertText({ bvid, subtitle: '', subState: 'fail' })
       }
     } catch (err) {
       errors.push(`${bvid}: ${err?.message ?? err}`)
@@ -1631,7 +1816,7 @@ function stateOf(store) {
     series: store.series(Math.max(5, Number(cfg.chartDays) || 60)),
     counts: store.counts(),
     last: LAST,
-    busy: { backfill: BACKFILL.running, refreshing: REFRESHING },
+    busy: { backfill: BACKFILL.running, refreshing: REFRESHING, running: taskRunning() },
     storage: store.mode,
     version: VERSION,
   }
@@ -1662,7 +1847,7 @@ function startTimer(store) {
       const cfg = store.getConfig()
       if (!cfg.enabled || !cfg.refreshEnabled) return
       const now = new Date()
-      const day = now.toISOString().slice(0, 10)
+      const day = cnToday()
       const due = dueSlot(cfg, now)
       if (!due) return
       // 关键：按「最近一个已到点的时间」判断，30 秒轮询就算跳过整分钟也会补跑；
@@ -1670,8 +1855,13 @@ function startTimer(store) {
       const last = cfg.lastRefresh || {}
       if (last.day === day && last.slot === due) return
       log(`定时刷新 ${day} ${due}${last.day === day ? '' : '（补跑）'}`)
+      // 先跑再记账：忙/失败不写 lastRefresh，30 秒后的下一跳会自然补跑
+      const r = await withTask('refresh', () => refresh(store))
+      if (r.busy || r.ok === false) {
+        log(`定时刷新没跑成：${r.error || r.message || '正忙'}（下轮重试）`)
+        return
+      }
       store.setConfig({ lastRefresh: { day, slot: due } })
-      await refresh(store)
     } catch (err) {
       log('定时刷新失败：' + (err?.message ?? err))
     }
@@ -1792,14 +1982,15 @@ export function mountRoutes(ctx) {
 
           if (req.method === 'POST' && p === '/refresh') {
             const body = await readBody(req)
-            const r = await refresh(store, { demo: !!body.demo })
+            const r = await withTask('refresh', () => refresh(store, { demo: !!body.demo }))
+            if (r.busy) return send(res, 409, r)
             return send(res, 200, { ok: !!r.ok, last: r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/backfill') {
             const body = await readBody(req)
-            const r = await backfill(store, body.days)
-            return send(res, 200, { ...r, state: stateOf(store) })
+            const r = await withTask('backfill', () => backfill(store, body.days))
+            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'GET' && p === '/logs') {
@@ -1815,11 +2006,14 @@ export function mountRoutes(ctx) {
           if (req.method === 'POST' && p === '/prune-old') {
             const body = await readBody(req)
             const n = Math.max(1, Number(body.days || store.getConfig().backfillDays || 30))
-            const r = trimWindow(store, n)
-            const days = aggregateStore(store)
-            if (body.saveWindow) store.setConfig({ backfillDays: n })
-            log(`清理旧数据：早于 ${r.cutoff} 删 ${r.removed} 条，超量删 ${r.trimmed} 条，剩 ${store.counts().videos} 条`)
-            return send(res, 200, { ok: true, ...r, days, counts: store.counts(), state: stateOf(store) })
+            const r = await withTask('prune', async () => {
+              const out = trimWindow(store, n)
+              const days = aggregateStore(store)
+              if (body.saveWindow) store.setConfig({ backfillDays: n })
+              log(`清理旧数据：早于 ${out.cutoff} 删 ${out.removed} 条，超量删 ${out.trimmed} 条，剩 ${store.counts().videos} 条`)
+              return { ok: true, ...out, days }
+            })
+            return send(res, r.busy ? 409 : 200, { ...r, counts: store.counts(), state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/purge-demo') {
@@ -1832,8 +2026,8 @@ export function mountRoutes(ctx) {
           if (req.method === 'POST' && p === '/cleanup') {
             const body = await readBody(req)
             const keep = Number(body.keepRawDays ?? store.getConfig().keepRawDays ?? 7)
-            const r = store.cleanup(keep)
-            return send(res, 200, { ok: true, ...r, counts: store.counts() })
+            const r = await withTask('cleanup', async () => ({ ok: true, ...store.cleanup(keep) }))
+            return send(res, r.busy ? 409 : 200, { ...r, counts: store.counts() })
           }
 
           if (req.method === 'POST' && p === '/reload') {
@@ -1842,7 +2036,10 @@ export function mountRoutes(ctx) {
               // 先拆旧路由再挂新路由，否则会撞 duplicate exact route
               try { old?.dispose() } catch { /* 旧实例收摊失败也继续 */ }
               const mod = await import(`./index.js?v=${Date.now()}`)
-              INSTANCE = mod.mountRoutes(ctx)
+              const inst = mod.mountRoutes(ctx)
+              INSTANCE = inst
+              // 重载出来的实例也要挂到 ctx 上：否则宿主再重载时它不会被拆，留下一套重复路由
+              ctx.effect(() => () => { try { inst.dispose() } catch { /* 收摊 */ } }, 'bili-vix: 热重载实例')
               return send(res, 200, { ok: true, version: mod.default?.version || '', message: '已重载插件' })
             } catch (err) {
               logErr('热重载失败：' + (err?.message ?? err))
@@ -1853,46 +2050,55 @@ export function mountRoutes(ctx) {
           if (req.method === 'POST' && p === '/backfill-new') {
             const body = await readBody(req)
             const days = Number(body.days || store.getConfig().backfillDays || 30)
-            const r = await backfillNewUps(store, { days, uid: body.uid ? String(body.uid) : '' })
-            return send(res, 200, { ok: !!r.ok, ...r, error: r.error })
+            const r = await withTask('backfill-new', () => backfillNewUps(store, { days, uid: body.uid ? String(body.uid) : '' }))
+            return send(res, r.busy ? 409 : 200, { ok: !!r.ok, ...r })
           }
 
           if (req.method === 'POST' && p === '/refetch') {
             const body = await readBody(req)
-            const r = await refetchAll(store, { days: Number(body.days) || 7 })
-            return send(res, 200, { ...r, state: stateOf(store) })
+            const r = await withTask('refetch', () => refetchAll(store, { days: Number(body.days) || 7 }))
+            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/refill-text') {
             const body = await readBody(req)
-            const r = await refillText(store, { limit: Number(body.limit) || 80 })
-            const scored = await scoreStore(store)
-            const days = aggregateStore(store)
-            return send(res, 200, { ok: true, ...r, scored: scored.scored, days, state: stateOf(store) })
+            const r = await withTask('refill-text', async () => {
+              const out = await refillText(store, { limit: Number(body.limit) || 80 })
+              const scored = await scoreStore(store)
+              const days = aggregateStore(store)
+              return { ok: true, ...out, scored: scored.scored, days }
+            })
+            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/rescore') {
-            // 强制重打分：删掉旧分数，按当前文本（含后补的字幕/评论）重新算
-            if (store.mode === 'sqlite') store.db.exec('DELETE FROM scores')
-            else store.data.scores = {}
-            const scored = await scoreStore(store)
-            const days = aggregateStore(store)
-            log(`重打分完成：${scored.scored} 条，模型命中 ${scored.modelHits || 0}`)
-            return send(res, 200, { ok: true, scored, days, state: stateOf(store) })
+            // 强制重打分：按当前文本（含后补的字幕/评论）重算；
+            // 不再整表删分数——原文已清理、重抓也没拿到的，保留旧分，避免退化成只看标题
+            const r = await withTask('rescore', async () => {
+              const scored = await scoreStore(store, { mode: 'force' })
+              const days = aggregateStore(store)
+              log(`重打分完成：${scored.scored} 条，模型命中 ${scored.modelHits || 0}，保留旧分 ${scored.kept || 0}`)
+              return { ok: true, scored, days }
+            })
+            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/redraw') {
             const body = await readBody(req)
+            const r = await withTask('redraw', async () => {
+              await primeCalendar(store)
+              const out = redraw(store)
+              return { ok: true, ...out }
+            })
             if (body.chartDays) store.setConfig({ chartDays: Number(body.chartDays) })
-            await primeCalendar(store)
-            const r = redraw(store)
-            return send(res, 200, { ok: true, ...r, state: stateOf(store) })
+            return send(res, r.busy ? 409 : 200, { ...r, state: stateOf(store) })
           }
 
           if (req.method === 'POST' && p === '/calibrate') {
             const body = await readBody(req)
             const days = Number(body.days || store.getConfig().calibrateDays || 180)
-            const r = await calibrate(store, days)
+            const r = await withTask('calibrate', () => calibrate(store, days))
+            if (r.busy) return send(res, 409, r)
             if (body.apply) store.setConfig({ bands: r.bands, bandsAuto: true, calibrateDays: days })
             return send(res, 200, { ok: true, ...r, state: stateOf(store) })
           }
@@ -1918,9 +2124,12 @@ export function mountRoutes(ctx) {
 
     log(`已挂载：dir=${STATE_DIR} storage=${store.mode} v=${VERSION}`)
 
+    let disposed = false
     return {
       store,
       dispose() {
+        if (disposed) return
+        disposed = true
         clearInterval(timer)
         for (const d of disposers) { try { d() } catch { /* 收摊 */ } }
       },
@@ -1934,9 +2143,11 @@ export default {
   version: VERSION,
   inject: ['webServer'],
   apply(ctx) {
-    INSTANCE = mountRoutes(ctx)
+    // 闭包抓住这一份实例：不能用模块级 INSTANCE，否则热重载后收摊会拆错对象
+    const inst = mountRoutes(ctx)
+    INSTANCE = inst
     logLine('info', `插件已挂载 v=${VERSION}`)
 
-    ctx.effect(() => () => { try { INSTANCE?.dispose() } catch { /* 收摊 */ } }, 'bili-vix: 收摊')
+    ctx.effect(() => () => { try { inst.dispose() } catch { /* 收摊 */ } }, 'bili-vix: 收摊')
   },
 }

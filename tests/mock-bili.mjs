@@ -4,6 +4,7 @@
  * 支持：--version / auth status / search user / user videos / video subtitle / comment list
  */
 import fs from 'node:fs'
+import { mockDay } from './_dates.mjs'
 import path from 'node:path'
 
 const dir = process.env.MOCK_DIR || '/tmp/bvx-mock'
@@ -34,14 +35,14 @@ if (args[0] === 'comment' && args[1] === 'list') out({ items: [{ content: '冲�
 if (args[0] === 'user' && args[1] === 'videos') {
   const n = Number(fs.existsSync(counterFile) ? fs.readFileSync(counterFile, 'utf8') : '0') + 1
   fs.writeFileSync(counterFile, String(n))
-  const day = '2026-11-27'
+  const day = mockDay()
   const mk = (bvid, hh, play) => ({ bvid, title: '标题' + bvid, pubdate: Date.parse(`${day}T${hh}:00:00+08:00`) / 1000, play, like: 100, coin: 10, favorite: 5, reply: 20, danmaku: 60 })
   // 翻页：第 2 页给一段更早的（用于测补历史）
   const pageIdx = Number((args[args.indexOf('--page') + 1]) || '1')
   if (pageIdx >= 2) {
     const older = []
     for (let i = 0; i < 4; i += 1) {
-      const d = new Date(Date.parse('2026-11-27T12:00:00+08:00') - (i + 2) * 86400e3)
+      const d = new Date(Date.now() - (i + 5) * 86400e3)
       older.push({
         bvid: `BVold${String(i).padStart(4, '0')}`,
         title: '旧视频' + i,
