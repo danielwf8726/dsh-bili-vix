@@ -144,5 +144,20 @@ const tx3 = store.textsOf('BVcm')
 store.setSubtitle('BVcm', '', 'fail')
 check('失败时不覆盖已有字幕', (store.textsOf('BVcm').subtitle || '') === '补到的字幕正文', store.textsOf('BVcm').subtitle)
 
+// ⑮ 空定向集合 = 一条都不处理（不能退化成全库重算）
+const rEmpty = await m.scoreStore(store, { mode: 'force', only: [] })
+check('空定向集合不处理任何记录', rEmpty.scored === 0 && rEmpty.kept === 0, `${rEmpty.scored}/${rEmpty.kept}`)
+
+// ⑯ 清理原文不能把「空评论确认次数」一起删掉
+store.upsertVideo({ bvid: 'BVoldcm', mid: '6', uname: 'y', title: 't', pubdate: '2026-11-20T10:00:00+08:00', view: 500, like_n: 5, coin: 1, fav: 1, reply: 1, danmaku: 1 })
+store.upsertText({ bvid: 'BVoldcm', subtitle: '突破新高', comments: ['冲啊'], cmState: 'ok' })
+await m.scoreStore(store)
+store.upsertText({ bvid: 'BVoldcm', comments: [], cmState: 'ok' })   // 第一次成功空
+check('计数记到 1', store.cmEmptyOf('BVoldcm') === 1, String(store.cmEmptyOf('BVoldcm')))
+store.cleanup(7)                                                    // 清掉 11-20 的原文
+const hadText = !!store.textsOf('BVoldcm')
+check('原文确实被清了', !hadText || (store.textsOf('BVoldcm').subtitle || '') === '', String(hadText))
+check('计数没跟着原文被删', store.cmEmptyOf('BVoldcm') === 1, String(store.cmEmptyOf('BVoldcm')))
+
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)

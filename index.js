@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.28'
+const VERSION = '0.7.29'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -189,6 +189,7 @@ CREATE TABLE IF NOT EXISTS texts (
   bvid TEXT PRIMARY KEY, subtitle TEXT, comments TEXT, danmaku TEXT,
   sub_state TEXT, cm_state TEXT, fetched_at TEXT, cm_empty INTEGER
 );
+CREATE TABLE IF NOT EXISTS text_meta (bvid TEXT PRIMARY KEY, cm_empty INTEGER);
 CREATE TABLE IF NOT EXISTS scores (
   bvid TEXT PRIMARY KEY, subtitle_pol REAL, comment_pol REAL, danmaku_pol REAL,
   title_pol REAL, arousal REAL, model TEXT, text_sig TEXT
@@ -212,8 +213,9 @@ export class Store {
     this.jsonPath = path.join(STATE_DIR, 'store.json')
     this.mode = 'json'
     this.data = readJsonSafely(this.jsonPath, {
-      videos: {}, texts: {}, scores: {}, daily_index: {}, prices: {}, config: {},
+      videos: {}, texts: {}, scores: {}, daily_index: {}, prices: {}, config: {}, meta: {},
     })
+    if (!this.data.meta) this.data.meta = {}
     // 可以用 BILI_VIX_STORAGE=json 强制走 JSON 降级路径（测试 / 排查用）
     const forceJson = process.env.BILI_VIX_STORAGE === 'json'
     if (DatabaseSync && !forceJson) {
@@ -251,6 +253,17 @@ export class Store {
         this.mode = 'sqlite'
         // 一次性修正历史数据的时区偏移：早期版本用 UTC 截日期，东八区凌晨发布的视频落到了前一天
         try { this.migrateDayTz() } catch (err) { logErr('修正 day 时区失败：' + (err?.message ?? err)) }
+        // 老库把「空评论确认次数」从 texts 搬到 text_meta（清理原文不能把这计数带走）
+        try {
+          if (!this.db.prepare("SELECT value FROM config WHERE key='cmEmptyMetaV1'").get()) {
+            const rows = this.db.prepare('SELECT bvid, cm_empty FROM texts WHERE cm_empty > 0').all()
+            const ins = this.db.prepare(`INSERT INTO text_meta(bvid,cm_empty) VALUES(?,?)
+              ON CONFLICT(bvid) DO UPDATE SET cm_empty=excluded.cm_empty`)
+            for (const r of rows) ins.run(r.bvid, r.cm_empty)
+            this.db.prepare("INSERT INTO config(key,value) VALUES('cmEmptyMetaV1','true') ON CONFLICT(key) DO UPDATE SET value='true'").run()
+            if (rows.length) log(`迁移空评论确认次数：${rows.length} 条`)
+          }
+        } catch (err) { logErr('迁移空评论计数失败：' + (err?.message ?? err)) }
       } catch (err) {
         log('SQLite 打开失败，降级 JSON：' + (err?.message ?? err))
       }
@@ -349,11 +362,13 @@ export class Store {
       this.db.prepare('DELETE FROM videos WHERE bvid=?').run(bvid)
       this.db.prepare('DELETE FROM texts WHERE bvid=?').run(bvid)
       this.db.prepare('DELETE FROM scores WHERE bvid=?').run(bvid)
+      this.db.prepare('DELETE FROM text_meta WHERE bvid=?').run(bvid)
       return
     }
     delete this.data.videos[bvid]
     delete this.data.texts[bvid]
     delete this.data.scores[bvid]
+    if (this.data.meta) delete this.data.meta[bvid]
   }
 
   upsertText(t) {
@@ -363,7 +378,7 @@ export class Store {
       const oldCm = asList(old.comments)
       const newCm = Array.isArray(t.comments) ? t.comments : []
       // 空值不覆盖已有内容；但「成功返回空」连续两次以上，就认定评论真的没了，允许归零
-      let cmEmpty = Number(old.cm_empty ?? old.cmEmpty ?? 0) || 0
+      let cmEmpty = this.cmEmptyOf(t.bvid)
       let comments = oldCm
       if (newCm.length) { comments = newCm; cmEmpty = 0 }
       else if (cmState === 'ok') {
@@ -382,14 +397,14 @@ export class Store {
       const old = this.db.prepare('SELECT * FROM texts WHERE bvid=?').get(t.bvid) || {}
       const n = norm(old)
       this.db.prepare(`
-        INSERT INTO texts(bvid,subtitle,comments,danmaku,sub_state,cm_state,fetched_at,cm_empty)
-        VALUES(?,?,?,?,?,?,?,?)
+        INSERT INTO texts(bvid,subtitle,comments,danmaku,sub_state,cm_state,fetched_at)
+        VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(bvid) DO UPDATE SET
           subtitle=excluded.subtitle, comments=excluded.comments, danmaku=excluded.danmaku,
-          sub_state=excluded.sub_state, cm_state=excluded.cm_state, fetched_at=excluded.fetched_at,
-          cm_empty=excluded.cm_empty
+          sub_state=excluded.sub_state, cm_state=excluded.cm_state, fetched_at=excluded.fetched_at
       `).run(t.bvid, n.subtitle, JSON.stringify(n.comments), JSON.stringify(n.danmaku),
-        subState, cmState, new Date().toISOString(), n.cmEmpty)
+        subState, cmState, new Date().toISOString())
+      this.setCmEmpty(t.bvid, n.cmEmpty)
       return
     }
     const old = this.data.texts[t.bvid] || {}
@@ -401,8 +416,29 @@ export class Store {
       danmaku: n.danmaku,
       subState,
       cmState,
-      cmEmpty: n.cmEmpty,
     }
+    this.data.meta = this.data.meta || {}
+    this.data.meta[t.bvid] = { cm_empty: n.cmEmpty }
+  }
+
+  /** 「成功返回空评论」的连续次数：存在独立的 text_meta 里，清理原文不影响它 */
+  cmEmptyOf(bvid) {
+    if (this.mode === 'sqlite') {
+      const r = this.db.prepare('SELECT cm_empty FROM text_meta WHERE bvid=?').get(bvid)
+      return Number(r?.cm_empty) || 0
+    }
+    return Number(this.data.meta?.[bvid]?.cm_empty) || 0
+  }
+
+  setCmEmpty(bvid, n) {
+    const v = Math.max(0, Number(n) || 0)
+    if (this.mode === 'sqlite') {
+      this.db.prepare(`INSERT INTO text_meta(bvid,cm_empty) VALUES(?,?)
+        ON CONFLICT(bvid) DO UPDATE SET cm_empty=excluded.cm_empty`).run(bvid, v)
+      return
+    }
+    this.data.meta = this.data.meta || {}
+    this.data.meta[bvid] = { cm_empty: v }
   }
 
   textsOf(bvid) {
@@ -659,6 +695,7 @@ export class Store {
           delete this.data.videos[v.bvid]
           delete this.data.texts[v.bvid]
           delete this.data.scores[v.bvid]
+          if (this.data.meta) delete this.data.meta[v.bvid]
           removed += 1
         }
       }
@@ -683,6 +720,7 @@ export class Store {
     `).run(cap)
     this.db.prepare('DELETE FROM texts WHERE bvid NOT IN (SELECT bvid FROM videos)').run()
     this.db.prepare('DELETE FROM scores WHERE bvid NOT IN (SELECT bvid FROM videos)').run()
+    this.db.prepare('DELETE FROM text_meta WHERE bvid NOT IN (SELECT bvid FROM videos)').run()
     this.db.prepare('DELETE FROM daily_index WHERE day NOT IN (SELECT DISTINCT day FROM videos)').run()
     const after = this.db.prepare('SELECT COUNT(*) c FROM videos').get().c
     try { this.db.exec('VACUUM') } catch { /* 忙时跳过 */ }
@@ -698,6 +736,7 @@ export class Store {
       this.db.prepare('DELETE FROM videos WHERE day < ?').run(cutoffDay)
       this.db.prepare('DELETE FROM texts WHERE bvid NOT IN (SELECT bvid FROM videos)').run()
       this.db.prepare('DELETE FROM scores WHERE bvid NOT IN (SELECT bvid FROM videos)').run()
+      this.db.prepare('DELETE FROM text_meta WHERE bvid NOT IN (SELECT bvid FROM videos)').run()
       // 指数表也一起收口，不然曲线里还留着没有视频的那些天
       this.db.prepare('DELETE FROM daily_index WHERE day < ?').run(cutoffDay)
       try { this.db.exec('VACUUM') } catch { /* 忙时跳过 */ }
@@ -707,6 +746,7 @@ export class Store {
           delete this.data.videos[bvid]
           delete this.data.texts[bvid]
           delete this.data.scores[bvid]
+          if (this.data.meta) delete this.data.meta[bvid]
           removed += 1
         }
       }
@@ -725,6 +765,7 @@ export class Store {
       this.db.exec("DELETE FROM videos WHERE bvid LIKE 'BVdemo%' OR mid LIKE 'demo%'")
       this.db.exec("DELETE FROM texts WHERE bvid LIKE 'BVdemo%'")
       this.db.exec("DELETE FROM scores WHERE bvid LIKE 'BVdemo%'")
+      this.db.exec("DELETE FROM text_meta WHERE bvid LIKE 'BVdemo%'")
       this.db.exec('DELETE FROM daily_index')
       this.db.exec('VACUUM')
     } else {
@@ -733,6 +774,7 @@ export class Store {
           delete this.data.videos[bvid]
           delete this.data.texts[bvid]
           delete this.data.scores[bvid]
+          if (this.data.meta) delete this.data.meta[bvid]
           removed += 1
         }
       }
@@ -966,7 +1008,8 @@ export async function scoreStore(store, { mode = 'pending', only = null } = {}) 
   }
 
   const pick = new Map()
-  const onlySet = Array.isArray(only) && only.length ? new Set(only) : null
+  // 传了 only（哪怕是空数组）就严格按它来：空集合 = 一条都不处理，绝不退化成全库
+  const onlySet = Array.isArray(only) ? new Set(only) : null
   let kept = 0
   if (onlySet) {
     // 定向重算：只算点名的那几条（比如刚补到字幕的），别的记录一律不动
@@ -1040,7 +1083,7 @@ export async function scoreStore(store, { mode = 'pending', only = null } = {}) 
 
     // 某一路这次没文本时保留上一版的这一路结果：只补回一路文本，不该把其他路复算不出的旧分抹成 0。
     // 例外：连续两次「成功返回空评论」= 评论真没了，这时允许归零。
-    const cmEmpty = Number(t.cm_empty ?? t.cmEmpty ?? 0) || 0
+    const cmEmpty = store.cmEmptyOf(v.bvid)
     store.upsertScore({
       bvid: v.bvid,
       subtitle_pol: canJudge ? applyMarketCtx(subPol, arousal, ctx) : (old?.subtitle_pol ?? 0),
