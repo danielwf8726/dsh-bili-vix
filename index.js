@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.31'
+const VERSION = '0.7.32'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -190,6 +190,15 @@ function textSig(title, t) {
   return `${SIG_VERSION}${raw.length}:${(h >>> 0).toString(36)}`
 }
 
+/** 非评论基线分开保存三路指纹，既能认纯评论删除，也能区分标题变化与清理丢失字幕/弹幕。 */
+function nonCommentSig(title, t) {
+  return [
+    textSig(title, {}),
+    textSig('', { subtitle: t?.subtitle }),
+    textSig('', { danmaku: t?.danmaku }),
+  ].join('|')
+}
+
 /** 评论/弹幕在 SQLite 里是 JSON 字符串、JSON 模式里是数组，读的时候统一 */
 function asList(raw) {
   if (Array.isArray(raw)) return raw.filter(Boolean)
@@ -216,7 +225,10 @@ CREATE TABLE IF NOT EXISTS texts (
   bvid TEXT PRIMARY KEY, subtitle TEXT, comments TEXT, danmaku TEXT,
   sub_state TEXT, cm_state TEXT, fetched_at TEXT, cm_empty INTEGER
 );
-CREATE TABLE IF NOT EXISTS text_meta (bvid TEXT PRIMARY KEY, cm_empty INTEGER, cm_zero_at TEXT);
+CREATE TABLE IF NOT EXISTS text_meta (
+  bvid TEXT PRIMARY KEY, cm_empty INTEGER, cm_zero_at TEXT,
+  score_sig TEXT, score_noncm_sig TEXT, seen_sig TEXT, seen_noncm_sig TEXT
+);
 CREATE TABLE IF NOT EXISTS scores (
   bvid TEXT PRIMARY KEY, subtitle_pol REAL, comment_pol REAL, danmaku_pol REAL,
   title_pol REAL, arousal REAL, model TEXT, text_sig TEXT
@@ -243,6 +255,12 @@ export class Store {
       videos: {}, texts: {}, scores: {}, daily_index: {}, prices: {}, config: {}, meta: {},
     })
     if (!this.data.meta) this.data.meta = {}
+    // 旧 JSON 的计数只搬家，不把恢复文本当成新的采集观察；独立元数据优先。
+    for (const [bvid, t] of Object.entries(this.data.texts || {})) {
+      if (this.data.meta[bvid]?.cm_empty == null && (t.cmEmpty != null || t.cm_empty != null)) {
+        this.data.meta[bvid] = { ...(this.data.meta[bvid] || {}), cm_empty: Number(t.cmEmpty ?? t.cm_empty) || 0 }
+      }
+    }
     // 可以用 BILI_VIX_STORAGE=json 强制走 JSON 降级路径（测试 / 排查用）
     const forceJson = process.env.BILI_VIX_STORAGE === 'json'
     if (DatabaseSync && !forceJson) {
@@ -264,6 +282,10 @@ export class Store {
           'ALTER TABLE scores ADD COLUMN text_sig TEXT',
           'ALTER TABLE texts ADD COLUMN cm_empty INTEGER',
           'ALTER TABLE text_meta ADD COLUMN cm_zero_at TEXT',
+          'ALTER TABLE text_meta ADD COLUMN score_sig TEXT',
+          'ALTER TABLE text_meta ADD COLUMN score_noncm_sig TEXT',
+          'ALTER TABLE text_meta ADD COLUMN seen_sig TEXT',
+          'ALTER TABLE text_meta ADD COLUMN seen_noncm_sig TEXT',
         ]) { try { this.db.exec(ddl) } catch { /* 已有该列 */ } }
         // 老数据的 day 从 pubdate 回填（按东八区，不是 UTC）
         try {
@@ -286,7 +308,7 @@ export class Store {
           if (!this.db.prepare("SELECT value FROM config WHERE key='cmEmptyMetaV1'").get()) {
             const rows = this.db.prepare('SELECT bvid, cm_empty FROM texts WHERE cm_empty > 0').all()
             const ins = this.db.prepare(`INSERT INTO text_meta(bvid,cm_empty) VALUES(?,?)
-              ON CONFLICT(bvid) DO UPDATE SET cm_empty=excluded.cm_empty`)
+              ON CONFLICT(bvid) DO UPDATE SET cm_empty=COALESCE(text_meta.cm_empty,excluded.cm_empty)`)
             for (const r of rows) ins.run(r.bvid, r.cm_empty)
             this.db.prepare("INSERT INTO config(key,value) VALUES('cmEmptyMetaV1','true') ON CONFLICT(key) DO UPDATE SET value='true'").run()
             if (rows.length) log(`迁移空评论确认次数：${rows.length} 条`)
@@ -360,6 +382,7 @@ export class Store {
   }
 
   upsertVideo(v) {
+    this.captureScoreInput(v.bvid)   // 标题先变时，必须在变更前核验旧评分输入。
     const day = v.day || cnDayOf(v.pubdate || '')
     if (this.mode === 'sqlite') {
       this.db.prepare(`
@@ -400,6 +423,7 @@ export class Store {
   }
 
   upsertText(t) {
+    this.captureScoreInput(t.bvid)   // 包括第二次成功空清掉评论之前；不能拿变更后的全文冒认旧基线。
     const subState = t.subState || (String(t.subtitle ?? '').trim() ? 'ok' : 'none')
     const cmState = t.cmState || (asList(t.comments).length ? 'ok' : 'none')
     const norm = (old) => {
@@ -408,7 +432,7 @@ export class Store {
       // 空值不覆盖已有内容；但「成功返回空」连续两次以上，就认定评论真的没了，允许归零
       let cmEmpty = this.cmEmptyOf(t.bvid)
       let comments = oldCm
-      if (newCm.length) { comments = newCm; cmEmpty = 0 }
+      if (newCm.length && cmState !== 'fail') { comments = newCm; cmEmpty = 0 }
       else if (cmState === 'ok') {
         cmEmpty += 1
         if (cmEmpty >= 2) comments = []
@@ -445,28 +469,74 @@ export class Store {
       subState,
       cmState,
     }
+    this.setCmEmpty(t.bvid, n.cmEmpty)
+  }
+
+  textMetaOf(bvid) {
+    if (this.mode === 'sqlite') return this.db.prepare('SELECT * FROM text_meta WHERE bvid=?').get(bvid) || {}
+    return this.data.meta?.[bvid] || {}
+  }
+
+  /** 只合并显式提供的字段，计数重置/恢复不能删掉评分基线或已消费快照。 */
+  mergeTextMeta(bvid, patch) {
+    const fields = ['cm_empty', 'cm_zero_at', 'score_sig', 'score_noncm_sig', 'seen_sig', 'seen_noncm_sig']
+    const keys = fields.filter((k) => patch[k] !== undefined)
+    if (!keys.length) return
+    if (this.mode === 'sqlite') {
+      this.db.prepare(`INSERT INTO text_meta(bvid,${keys.join(',')}) VALUES(?,${keys.map(() => '?').join(',')})
+        ON CONFLICT(bvid) DO UPDATE SET ${keys.map((k) => `${k}=excluded.${k}`).join(',')}`)
+        .run(bvid, ...keys.map((k) => patch[k]))
+      return
+    }
     this.data.meta = this.data.meta || {}
-    this.data.meta[t.bvid] = { cm_empty: n.cmEmpty }
+    this.data.meta[bvid] = { ...(this.data.meta[bvid] || {}), ...Object.fromEntries(keys.map((k) => [k, patch[k]])) }
+  }
+
+  /** score_* 是正常评分的实际输入；seen_* 是最后已处理观察，可由评论局部事件单独推进。 */
+  recordScoreInput(bvid, title, t) {
+    const sig = textSig(title, t)
+    const noncm = nonCommentSig(title, t)
+    this.mergeTextMeta(bvid, { score_sig: sig, score_noncm_sig: noncm, seen_sig: sig, seen_noncm_sig: noncm })
+  }
+
+  /** 旧记录只能在当前全文与 v2 评分指纹相等时懒补可靠基线，绝不反推已丢失字幕。 */
+  captureScoreInput(bvid) {
+    const score = this.mode === 'sqlite'
+      ? this.db.prepare('SELECT text_sig,comment_pol FROM scores WHERE bvid=?').get(bvid) : this.data.scores[bvid]
+    const sig = String(score?.text_sig || '')
+    if (!sig.startsWith(SIG_VERSION)) return
+    let meta = this.textMetaOf(bvid)
+    const needsZeroObservation = !meta.seen_sig && !!meta.cm_zero_at && Number(score?.comment_pol) === 0
+      && (!meta.score_sig || meta.score_sig === sig)
+    if (meta.score_sig === sig && meta.score_noncm_sig && !needsZeroObservation) return
+    const v = this.mode === 'sqlite'
+      ? this.db.prepare('SELECT title FROM videos WHERE bvid=?').get(bvid) : this.data.videos[bvid]
+    if (!v) return
+    const t = this.textsOf(bvid) || {}
+    const currentSig = textSig(v.title, t)
+    // 0.7.31 的归零时间证明已消费过空评论。变更前保留空观察，不能冒认旧字幕评分输入。
+    // 已持非空评论时，只有全文吻合旧 v2 评分才可还原该局部归零观察；其它真实变更照常补算。
+    if (needsZeroObservation && (!asList(t.comments).length || currentSig === sig)) {
+      const empty = { ...t, comments: [] }
+      this.mergeTextMeta(bvid, { seen_sig: textSig(v.title, empty), seen_noncm_sig: nonCommentSig(v.title, empty) })
+      meta = this.textMetaOf(bvid)
+    }
+    if (meta.score_sig === sig && meta.score_noncm_sig) return
+    if (currentSig !== sig) return
+    // 懒补只证明评分输入，不冒认某次局部观察已被消费。
+    this.mergeTextMeta(bvid, {
+      score_sig: sig, score_noncm_sig: nonCommentSig(v.title, t),
+      ...(meta.score_sig && meta.score_sig !== sig ? { seen_sig: null, seen_noncm_sig: null } : {}),
+    })
   }
 
   /** 「成功返回空评论」的连续次数：存在独立的 text_meta 里，清理原文不影响它 */
   cmEmptyOf(bvid) {
-    if (this.mode === 'sqlite') {
-      const r = this.db.prepare('SELECT cm_empty FROM text_meta WHERE bvid=?').get(bvid)
-      return Number(r?.cm_empty) || 0
-    }
-    return Number(this.data.meta?.[bvid]?.cm_empty) || 0
+    return Number(this.textMetaOf(bvid).cm_empty) || 0
   }
 
   setCmEmpty(bvid, n) {
-    const v = Math.max(0, Number(n) || 0)
-    if (this.mode === 'sqlite') {
-      this.db.prepare(`INSERT INTO text_meta(bvid,cm_empty) VALUES(?,?)
-        ON CONFLICT(bvid) DO UPDATE SET cm_empty=excluded.cm_empty`).run(bvid, v)
-      return
-    }
-    this.data.meta = this.data.meta || {}
-    this.data.meta[bvid] = { cm_empty: v }
+    this.mergeTextMeta(bvid, { cm_empty: Math.max(0, Number(n) || 0) })
   }
 
   textsOf(bvid) {
@@ -495,6 +565,7 @@ export class Store {
    * 否则「把旧评论原样回写」会被保存层当成又一次成功空采集。
    */
   setSubtitle(bvid, subtitle, state = 'ok') {
+    this.captureScoreInput(bvid)
     const now = new Date().toISOString()
     if (this.mode === 'sqlite') {
       const old = this.db.prepare('SELECT subtitle FROM texts WHERE bvid=?').get(bvid)
@@ -524,16 +595,13 @@ export class Store {
     if (this.data.scores[bvid]) this.data.scores[bvid].comment_pol = 0
   }
 
-  /** 记下「这次确认为空已经处理过了」，跟原文分开存，清理/重开都还在 */
-  markCmZeroed(bvid) {
-    const now = new Date().toISOString()
-    if (this.mode === 'sqlite') {
-      this.db.prepare(`INSERT INTO text_meta(bvid,cm_empty,cm_zero_at) VALUES(?,?,?)
-        ON CONFLICT(bvid) DO UPDATE SET cm_zero_at=excluded.cm_zero_at`).run(bvid, 2, now)
-      return
-    }
-    this.data.meta = this.data.meta || {}
-    this.data.meta[bvid] = { ...(this.data.meta[bvid] || {}), cm_empty: 2, cm_zero_at: now }
+  /** 局部事件只推进已消费输入，不改 score_* 或原 score.text_sig；恢复评论与 seen_* 比较。 */
+  markCmZeroed(bvid, title, t) {
+    this.mergeTextMeta(bvid, {
+      cm_zero_at: new Date().toISOString(),
+      seen_sig: textSig(title, t),
+      seen_noncm_sig: nonCommentSig(title, t),
+    })
   }
 
   /** 只改强度（互动分位），不动极性：换标尺时把老记录拉齐，避免同一天里混两把尺 */
@@ -714,8 +782,23 @@ export class Store {
       this.upsertVideo({ ...v, day: v.day || cnDayOf(v.pubdate || '') })
       nV += 1
     }
-    for (const t of Object.values(backup.texts || {})) { this.upsertText(t); nT += 1 }
+    // 恢复是快照导入，不走 upsertText 的采集观察逻辑（不能虚增空评论次数）。
+    for (const t of Object.values(backup.texts || {})) {
+      this.db.prepare(`INSERT INTO texts(bvid,subtitle,comments,danmaku,sub_state,cm_state,fetched_at,cm_empty)
+        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(bvid) DO UPDATE SET
+        subtitle=excluded.subtitle,comments=excluded.comments,danmaku=excluded.danmaku,
+        sub_state=excluded.sub_state,cm_state=excluded.cm_state,fetched_at=excluded.fetched_at,cm_empty=excluded.cm_empty`)
+        .run(t.bvid, t.subtitle ?? '', JSON.stringify(asList(t.comments)), JSON.stringify(asList(t.danmaku)),
+          t.subState ?? t.sub_state ?? null, t.cmState ?? t.cm_state ?? null, t.fetched_at ?? null,
+          Number(t.cmEmpty ?? t.cm_empty) || 0)
+      const meta = backup.meta?.[t.bvid]
+      if (meta?.cm_empty == null && this.textMetaOf(t.bvid).cm_empty == null) {
+        this.setCmEmpty(t.bvid, t.cmEmpty ?? t.cm_empty ?? 0)
+      }
+      nT += 1
+    }
     for (const sc of Object.values(backup.scores || {})) this.upsertScore(sc)
+    for (const [bvid, meta] of Object.entries(backup.meta || {})) this.mergeTextMeta(bvid, meta)
     for (const d of Object.values(backup.daily_index || {})) this.upsertDay(d)
     for (const [day, close] of Object.entries(backup.prices || {})) this.upsertPrice(day, Number(close))
     // 配置也要带回来：降级期间用户改的 UP / 区间 / 时间点都存在 JSON 里
@@ -842,6 +925,8 @@ export class Store {
     let removed = 0
     if (this.mode === 'sqlite') {
       const before = this.db.prepare('SELECT COUNT(*) c FROM texts').get().c
+      const raw = this.db.prepare('SELECT v.bvid FROM videos v JOIN scores s ON s.bvid=v.bvid JOIN texts t ON t.bvid=v.bvid WHERE v.day < ?').all(cutoff)
+      for (const v of raw) this.captureScoreInput(v.bvid)
       this.db.prepare(`
         DELETE FROM texts WHERE bvid IN (
           SELECT v.bvid FROM videos v JOIN scores s ON s.bvid=v.bvid WHERE v.day < ?
@@ -853,6 +938,7 @@ export class Store {
     } else {
       for (const [bvid, v] of Object.entries(this.data.videos)) {
         if (v.day < cutoff && this.data.scores[bvid] && this.data.texts[bvid]) {
+          this.captureScoreInput(bvid)
           delete this.data.texts[bvid]
           removed += 1
         }
@@ -1037,11 +1123,15 @@ export function applyMarketCtx(pol, arousal, ctx) {
 }
 
 export async function scoreStore(store, { mode = 'pending', only = null } = {}) {
+  // 先限范围；空定向集合不评分，也不懒补元数据或建立强度标尺。
+  const onlySet = Array.isArray(only) ? new Set(only) : null
+  const emptyResult = { scored: 0, normal: 0, commentOnly: 0, zeroed: 0, modelHits: 0, useModel: false, kept: 0 }
+  if (onlySet && onlySet.size === 0) return emptyResult
   const cfg = store.getConfig()
   const known = store.allVideosWithScore()
   const pending = store.pendingVideos()
   const all = [...known, ...pending]
-  if (!all.length) return { scored: 0, modelHits: 0, useModel: false, kept: 0 }
+  if (!all.length) return emptyResult
   const knots = ensureArousalKnots(store, cfg, all)
   const useModel = !!(cfg.useModel && cfg.modelProvider && cfg.modelId && LLM)
 
@@ -1051,37 +1141,51 @@ export async function scoreStore(store, { mode = 'pending', only = null } = {}) 
     return !!(String(t.subtitle || '').trim() || asList(t.comments).length || asList(t.danmaku).length)
   }
   const oldOf = new Map(known.map((v) => [v.bvid, v]))
-  // 输入指纹变了才算「该重算」：没有指纹的老记录一律冻结，不被顺手改掉
-  const staleOf = (v) => {
-    const sig = String(v.text_sig || '')
-    // 没有指纹、或指纹是别的版本算的：一律冻结，绝不因为「算法变了」去重算老记录
-    if (!sig.startsWith(SIG_VERSION)) return false
-    return sig !== textSig(v.title, textOf(v.bvid))
-  }
-
-  // 传了 only（哪怕是空数组）就严格按它来：空集合 = 一条都不处理，绝不退化成全库
-  const onlySet = Array.isArray(only) ? new Set(only) : null
-  if (onlySet && onlySet.size === 0) {
-    return { scored: 0, zeroed: 0, modelHits: 0, useModel: false, kept: 0 }
-  }
   const inScope = (v) => !onlySet || onlySet.has(v.bvid)
 
-  // 普通/强制/定向共用一套分类：能算分的去算分，「只有确认空评论」的走局部归零，其余冻结
+  // 普通/强制/定向共用分类。只有可靠非评论基线吻合，才把全文差异认成纯评论删除。
   const queue = []
   const zeroQueue = []
   let kept = 0
-  for (const v of pending) if (inScope(v)) queue.push(v)    // 新视频没有旧分，总要打分
+  for (const v of pending) if (inScope(v)) queue.push(v)
   for (const v of known) {
     if (!inScope(v)) continue
+    store.captureScoreInput(v.bvid)
+    const raw = store.textsOf(v.bvid)
+    const t = raw || {}
     const hasNow = hasText(v.bvid)
-    // 有真实文本 + （输入变了 或 显式强制重算）→ 正常评分（评论若确认空，会在评分里归零）
-    if (hasNow && (staleOf(v) || mode === 'force' || onlySet)) { queue.push(v); continue }
-    // 没有可评分的新输入，但评论已确认空两次且旧评论分非零 → 评论专用更新
-    if (store.cmEmptyOf(v.bvid) >= 2 && (v.comment_pol || 0) !== 0) { zeroQueue.push(v); continue }
-    if (mode === 'force' && knots.length) {
-      // 极性冻结，但强度按新标尺拉齐（同一把尺，才不会同一天里两种口径混着算）
-      store.updateArousal(v.bvid, arousalOf(engagement(v), knots))
+    const sig = textSig(v.title, t)
+    const noncm = nonCommentSig(v.title, t)
+    const scoreSig = String(v.text_sig || '')
+    const versioned = scoreSig.startsWith(SIG_VERSION)
+    const meta = store.textMetaOf(v.bvid)
+    const reliable = versioned && meta.score_sig === scoreSig && !!meta.score_noncm_sig
+    // 旧归零观察独立保存；恢复输入吻合旧评分并懒补基线后，仍须与该空观察比较。
+    // 非评论评分基线尚不可证实时，不能把当前空观察冒认成新增字幕已评分。
+    const seenSig = reliable ? (meta.seen_sig || meta.score_sig) : scoreSig
+    const seenNoncm = reliable ? (meta.seen_noncm_sig || meta.score_noncm_sig) : null
+    const confirmed = store.cmEmptyOf(v.bvid) >= 2 && asList(t.comments).length === 0
+    // 原文早已为空但旧评论分被保留时，确认次数升级本身就是待消费事件，全文未变也要局部归零。
+    const pureDeletion = confirmed && reliable && noncm === seenNoncm
+      && (sig !== meta.score_sig || (v.comment_pol || 0) !== 0)
+    // 只有评论的记录清空后仍可出现真实新标题；但原文整条已清理时不反推旧字幕/弹幕。
+    const titleOnlyChange = !!raw && reliable && noncm !== seenNoncm
+      && noncm.split('|').slice(1).join('|') === seenNoncm.split('|').slice(1).join('|')
+    // 已清理原文时维持保护：不能猜旧字幕；确认事件仍可独立消费，包括旧非版本指纹。
+    const frozenEmpty = confirmed && !hasNow && !titleOnlyChange
+    if (pureDeletion || frozenEmpty) {
+      // cleanup 只会丢原文，不是新的评论观察；已归零且留有消费标记时不能再次消费。
+      const consumed = meta.seen_sig === sig || (frozenEmpty && !pureDeletion && !!meta.cm_zero_at)
+      if (!consumed || (v.comment_pol || 0) !== 0) zeroQueue.push(v)
+      else kept += 1
+      continue
     }
+    // 新字幕/标题/弹幕与确认空同时出现时，此处仍走正常评分；恢复评论与已消费输入比较。
+    if ((hasNow || titleOnlyChange) && ((versioned && sig !== seenSig) || mode === 'force' || onlySet)) {
+      queue.push(v)
+      continue
+    }
+    if (mode === 'force' && knots.length) store.updateArousal(v.bvid, arousalOf(engagement(v), knots))
     kept += 1
   }
   if (useModel) queue.sort((a, b) => String(b.pubdate).localeCompare(String(a.pubdate)))
@@ -1143,18 +1247,19 @@ export async function scoreStore(store, { mode = 'pending', only = null } = {}) 
       model: modelTag,
       text_sig: textSig(v.title, t),
     })
-    // 这次评分里顺手把评论清零了：也记一笔确认事件
-    if (cmEmpty >= 2) store.markCmZeroed(v.bvid)
+    store.recordScoreInput(v.bvid, v.title, t)
+    // 正常评分记录完整新输入；局部事件不能覆盖它。
+    if (cmEmpty >= 2 && comments.length === 0) store.markCmZeroed(v.bvid, v.title, t)
   }
   // 评论专用更新：只置零 comment_pol，别的字段一个字都不改，也不碰模型
   for (const v of zeroQueue) {
     store.zeroCommentPolarity(v.bvid)
-    store.markCmZeroed(v.bvid)
+    store.markCmZeroed(v.bvid, v.title, textOf(v.bvid))
   }
   if (zeroQueue.length) log(`评论已确认为空：${zeroQueue.length} 条只归零评论分（其余评分保持不动）`)
 
   store.flush()
-  return { scored: queue.length, zeroed: zeroQueue.length, modelHits, useModel, kept }
+  return { scored: queue.length + zeroQueue.length, normal: queue.length, commentOnly: zeroQueue.length, zeroed: zeroQueue.length, modelHits, useModel, kept }
 }
 
 // ─────────────────────────────────────────────────────────────── 合成

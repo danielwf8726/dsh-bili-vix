@@ -12,6 +12,7 @@ process.env.DSH_HOME = home
 
 const m = await import('../index.js')
 const store = new m.Store()
+if (store.mode !== 'sqlite') throw new Error('consistency 需要支持 node:sqlite 的 Node；JSON 请单独运行 json_mode')
 if (store.mode === 'sqlite') store.db.exec('DELETE FROM videos; DELETE FROM texts; DELETE FROM scores; DELETE FROM daily_index')
 
 const fails = []
@@ -124,9 +125,9 @@ const rC = await m.scoreStore(store)
 const c2 = store.db.prepare("SELECT comment_pol FROM scores WHERE bvid='BVcm'").get()
 check('连续两次空评论才归零', c2.comment_pol === 0 && rC.scored >= 1, String(c2.comment_pol))
 
-// ⑫ 定向重算：只算点名的那条
+// ⑫ 已消费的纯评论删除，即使定向也不能拿剩下的旧字幕再评分
 const rOnly = await m.scoreStore(store, { only: ['BVcm'] })
-check('定向重算只算指定的', rOnly.scored === 1, String(rOnly.scored))
+check('定向不重复消费评论删除', rOnly.scored === 0 && rOnly.normal === 0, String(rOnly.scored))
 
 // ⑬ 旧版指纹（没有版本前缀）不触发重算——算法升级不等于内容变了
 store.db.prepare("UPDATE scores SET text_sig='9:10ljseb' WHERE bvid='BVcm'").run()
@@ -235,6 +236,236 @@ const reopened = new m.Store()
 const zRow = reopened.db.prepare("SELECT comment_pol FROM scores WHERE bvid='BVzero0'").get()
 check('重开后归零结果还在', (zRow?.comment_pol ?? -1) === 0, String(zRow?.comment_pol))
 check('重开后归零标记还在', !!reopened.db.prepare("SELECT cm_zero_at FROM text_meta WHERE cm_zero_at IS NOT NULL LIMIT 1").get())
+
+// ── 两项评论缺陷回归：真实假模型调用计数，模拟路由注册但不监听端口 ──
+let llmCalls = 0
+store.setConfig({ useModel: true, modelProvider: 'test', modelId: 'comment', refreshEnabled: false })
+m.aggregateStore(store)   // 已有日指数，挂载假服务不触发首启演示刷新。
+const mockMount = m.mountRoutes({
+  get: () => ({ stream: () => { llmCalls += 1; return (async function* () { yield { type: 'text-delta', text: '{"polarity":42}' } })() } }),
+  effect: () => {},
+  webServer: { register: () => () => {}, tapIndex: () => () => {} },
+})
+mockMount.dispose()       // 注入 LLM 后立即移除定时器；没有 HTTP server/CLI/网络请求。
+await m.scoreStore(store)
+const commentText = ['冲啊，利好，满仓']
+const oldDay = new Date(Date.now() - 40 * 86400e3 + 8 * 3600e3).toISOString().slice(0, 10)
+const seedEvent = async (bvid, subtitle = '突破新高加仓', pubdate = '2026-12-07T17:00:00+08:00') => {
+  store.upsertVideo({ ...mkV(bvid, bvid), pubdate })
+  store.upsertText({ bvid, subtitle, comments: commentText, danmaku: ['冲啊'], cmState: 'ok' })
+  if (!subtitle) store.db.prepare("UPDATE texts SET danmaku='[]' WHERE bvid=?").run(bvid)
+  const result = await m.scoreStore(store)
+  check(`${bvid}：正常评分记录实际输入`, result.normal === 1 && store.textMetaOf(bvid).score_sig === snapOf(bvid).text_sig)
+  return snapOf(bvid)
+}
+const confirmEmpty = (bvid) => {
+  store.upsertText({ bvid, comments: [], cmState: 'ok' })
+  store.upsertText({ bvid, comments: [], cmState: 'ok' })
+}
+const idle = async (label, s = store) => {
+  const calls = llmCalls
+  const r = await m.scoreStore(s)
+  check(`${label}：pending 不入队/不调模型`, r.scored === 0 && r.normal === 0 && r.commentOnly === 0 && r.modelHits === 0 && llmCalls === calls,
+    JSON.stringify(r))
+}
+
+for (const subtitle of ['', '突破新高加仓']) {
+  for (const [idx, [name]] of MODES.entries()) {
+    const bvid = `BVinput${subtitle ? 'S' : 'C'}${idx}`
+    await seedEvent(bvid, subtitle)
+    // 模拟既有 v2 LLM 评分但尚无新元数据：只能在变更前全文吻合时懒补。
+    store.db.prepare('DELETE FROM text_meta WHERE bvid=?').run(bvid)
+    store.db.prepare('UPDATE scores SET subtitle_pol=-37.25, arousal=73.5 WHERE bvid=?').run(bvid)
+    const before = snapOf(bvid)
+    check(`${bvid}：旧模型来源已设`, before.model === 'llm:test/comment')
+    store.upsertText({ bvid, comments: [], cmState: 'ok' })
+    const firstCalls = llmCalls
+    const first = await m.scoreStore(store)
+    check(`${bvid}：一次空不清分/不调模型`, first.scored === 0 && onlyCmChanged(before, snapOf(bvid)) && snapOf(bvid).comment_pol === before.comment_pol && llmCalls === firstCalls)
+    store.upsertText({ bvid, comments: [], cmState: 'fail' })
+    check(`${bvid}：失败不推进计数`, store.cmEmptyOf(bvid) === 1)
+    store.upsertText({ bvid, comments: [], cmState: 'ok' })
+    store.upsertText({ bvid, comments: ['失败响应的残片'], cmState: 'fail' })
+    check(`${bvid}：确认后失败不撤销确认`, store.cmEmptyOf(bvid) === 2)
+    const calls = llmCalls
+    const options = idx === 0 ? {} : idx === 1 ? { mode: 'force', only: [bvid] } : { only: [bvid] }
+    const r = await m.scoreStore(store, options)
+    const after = snapOf(bvid)
+    check(`${name}/${subtitle ? '保留字幕' : '零文本'}：只消费一次评论`, r.commentOnly === 1 && r.normal === 0 && r.scored === 1 && r.zeroed === 1)
+    check(`${bvid}：完整 score 只改 comment_pol（含 text_sig/LLM/市场极性）`, after.comment_pol === 0 && onlyCmChanged(before, after))
+    check(`${bvid}：模型零额外调用`, r.modelHits === 0 && llmCalls === calls)
+    const meta = store.textMetaOf(bvid)
+    check(`${bvid}：评分与消费指纹分离`, meta.score_sig === before.text_sig && meta.seen_sig !== before.text_sig && meta.score_noncm_sig === meta.seen_noncm_sig)
+    await idle(bvid)
+  }
+}
+
+// 任务21①：补回 S 的正常评分已记录 S+空C，但未确认的旧评论分还在；确认升级不能要求全文变化。
+for (const [idx, name] of ['pending', 'force', 'only'].entries()) {
+  const bvid = `BVconfirmLate${idx}`
+  const original = await seedEvent(bvid, '突破新高加仓', `${oldDay}T10:00:00+08:00`)
+  store.cleanup(7)
+  store.setSubtitle(bvid, '突破新高加仓', 'ok')
+  const partial = await m.scoreStore(store)
+  check(`${name}：补字幕正常评分仍保留未确认评论分`, partial.normal === 1 && snapOf(bvid).comment_pol === original.comment_pol && snapOf(bvid).text_sig !== original.text_sig)
+  store.db.prepare('UPDATE scores SET subtitle_pol=-37.25, arousal=73.5 WHERE bvid=?').run(bvid)
+  const before = snapOf(bvid)
+  check(`${name}：正常基线已是当前 S+空C`, store.textMetaOf(bvid).score_sig === before.text_sig && store.textMetaOf(bvid).seen_sig === before.text_sig && before.model === 'llm:test/comment')
+  store.upsertText({ bvid, comments: [], cmState: 'ok' })
+  await idle(`${name}：空文本基线仅一次确认`)
+  check(`${name}：一次确认仍保留评论分`, store.cmEmptyOf(bvid) === 1 && snapOf(bvid).comment_pol === before.comment_pol)
+  store.upsertText({ bvid, comments: [], cmState: 'ok' })
+  const calls = llmCalls
+  const opts = idx === 0 ? {} : idx === 1 ? { mode: 'force', only: [bvid] } : { only: [bvid] }
+  const result = await m.scoreStore(store, opts)
+  const after = snapOf(bvid)
+  check(`${name}：全文不变，确认升级仍 commentOnly`, result.scored === 1 && result.normal === 0 && result.commentOnly === 1 && result.modelHits === 0 && llmCalls === calls)
+  check(`${name}：完整评分只改评论（含原 sig/LLM/市场极性）`, after.comment_pol === 0 && onlyCmChanged(before, after))
+  await idle(`${name}：确认升级消费后`)
+}
+
+// 任务21②：保留旧归零时间/计数，仅清空本轮四个快照列，真实模拟 0.7.31 已归零记录。
+const oldZeroAt = '2026-11-01T00:00:00.000Z'
+for (const state of ['empty', 'reopen', 'already', 'no-marker', 'unversioned']) {
+  const bvid = `BVlegacyZero${state}`
+  const original = await seedEvent(bvid, '突破新高加仓', `${oldDay}T10:00:00+08:00`)
+  store.db.prepare('UPDATE scores SET comment_pol=0 WHERE bvid=?').run(bvid)
+  if (state === 'unversioned') store.db.prepare("UPDATE scores SET text_sig='9:legacy-zero' WHERE bvid=?").run(bvid)
+  const hasComments = state === 'already' || state === 'no-marker'
+  if (!hasComments) store.db.prepare("UPDATE texts SET subtitle='',comments='[]',danmaku='[]',cm_state='ok' WHERE bvid=?").run(bvid)
+  store.db.prepare(`UPDATE text_meta SET cm_empty=?,cm_zero_at=?,score_sig=NULL,score_noncm_sig=NULL,seen_sig=NULL,seen_noncm_sig=NULL WHERE bvid=?`)
+    .run(hasComments ? 0 : 2, state === 'no-marker' ? null : oldZeroAt, bvid)
+  const legacyMeta = store.textMetaOf(bvid)
+  check(`${state}：旧归零 fixture 保留 meta 而无新快照`, !!legacyMeta.bvid && legacyMeta.cm_zero_at === (state === 'no-marker' ? null : oldZeroAt) && !legacyMeta.score_sig && !legacyMeta.seen_sig)
+  let work = store
+  if (state === 'reopen') {
+    store.cleanup(7)
+    work = new m.Store()
+    check('旧归零 cleanup/reopen 不虚构评分基线', !work.textMetaOf(bvid).score_sig && work.textMetaOf(bvid).cm_zero_at === oldZeroAt)
+  }
+  const frozen = snapOf(bvid)
+  if (!hasComments) {
+    work.upsertText({ bvid, subtitle: '突破新高加仓', comments: commentText, danmaku: ['冲啊'], subState: 'ok', cmState: 'ok' })
+    if (state !== 'unversioned') {
+      const observed = work.textMetaOf(bvid)
+      check(`${state}：恢复前捕获空观察且不冒认旧字幕基线`, !observed.score_sig && !!observed.seen_sig && observed.seen_sig !== original.text_sig && observed.cm_zero_at === oldZeroAt && observed.cm_empty === 0)
+    }
+  }
+  const calls = llmCalls
+  const result = await m.scoreStore(work)
+  const eligible = state !== 'no-marker' && state !== 'unversioned'
+  if (eligible) {
+    const recovered = snapOf(bvid)
+    const meta = work.textMetaOf(bvid)
+    check(`${state}：旧原样 C 恢复走 normal/LLM`, result.normal === 1 && result.commentOnly === 0 && result.modelHits === 1 && llmCalls === calls + 1 && recovered.comment_pol > 0 && recovered.text_sig === original.text_sig && recovered.model === original.model)
+    check(`${state}：懒补评分基线后正常消费恢复观察`, meta.score_sig === original.text_sig && meta.seen_sig === original.text_sig && meta.cm_zero_at === oldZeroAt)
+  } else check(`${state}：未知归零/旧非版本指纹不自动重算`, result.scored === 0 && llmCalls === calls && JSON.stringify(snapOf(bvid)) === JSON.stringify(frozen))
+  await idle(`${state}：旧记录恢复后`, work)
+  const consumedMeta = { ...work.textMetaOf(bvid) }
+  work.cleanup(7)
+  const reopenedZero = new m.Store()
+  check(`${state}：清理重开不丢消费结果`, JSON.stringify(reopenedZero.textMetaOf(bvid)) === JSON.stringify(consumedMeta))
+  await idle(`${state}：再次清理重开后`, reopenedZero)
+  reopenedZero.db.close()
+  if (work !== store) work.db.close()
+}
+
+// 只有 C -> 两次空 -> C 原样恢复：即使再次等于旧 score.text_sig，也必须补算。
+const restoreId = 'BVinputRestore'
+const original = await seedEvent(restoreId, '')
+confirmEmpty(restoreId)
+await m.scoreStore(store)
+const consumed = { ...store.textMetaOf(restoreId) }
+store.upsertText({ bvid: restoreId, comments: commentText, cmState: 'ok' })
+check('恢复评论重置计数但保留消费快照', store.cmEmptyOf(restoreId) === 0 && store.textMetaOf(restoreId).seen_sig === consumed.seen_sig && store.textMetaOf(restoreId).cm_zero_at === consumed.cm_zero_at)
+const restore = await m.scoreStore(store)
+check('原样评论恢复走 normal', restore.normal === 1 && restore.commentOnly === 0 && snapOf(restoreId).comment_pol > 0 && snapOf(restoreId).text_sig === original.text_sig)
+await idle('评论恢复后')
+
+// 原文完整的显式 force 必须正常重算模型，而不是归零通道。
+const fullId = 'BVinputFull'
+await seedEvent(fullId)
+const forceCalls = llmCalls
+const fullForce = await m.scoreStore(store, { mode: 'force', only: [fullId] })
+check('完整原文 force 正常评分', fullForce.normal === 1 && fullForce.commentOnly === 0 && fullForce.modelHits === 1 && llmCalls === forceCalls + 1)
+
+// 标题/字幕先变，或与确认同时改变弹幕，都不能被旧基线吞掉。
+for (const channel of ['subtitle', 'title', 'title-empty', 'danmaku', 'simultaneous', 'untrusted']) {
+  const bvid = `BVinputChange${channel}`
+  const before = await seedEvent(bvid, channel === 'title-empty' ? '' : undefined)
+  store.db.prepare('DELETE FROM text_meta WHERE bvid=?').run(bvid)
+  if (channel === 'subtitle') store.setSubtitle(bvid, '跌停割肉恐慌跑路', 'ok')
+  if (channel === 'title' || channel === 'title-empty') store.upsertVideo({ ...mkV(bvid, bvid), title: '跌停恐慌' })
+  if (channel === 'untrusted') {
+    store.db.prepare("UPDATE texts SET subtitle='跌停割肉恐慌跑路' WHERE bvid=?").run(bvid)
+    store.captureScoreInput(bvid)
+    check('已变当前输入不能冒认旧评分基线', !store.textMetaOf(bvid).score_sig)
+  }
+  store.upsertText({ bvid, comments: [], cmState: 'ok' })
+  store.upsertText({ bvid, comments: [], cmState: 'ok',
+    ...(channel === 'simultaneous' ? { subtitle: '跌停割肉恐慌跑路', subState: 'ok' } : {}),
+    ...(channel === 'danmaku' ? { danmaku: ['跌停恐慌'] } : {}),
+  })
+  const calls = llmCalls
+  const r = await m.scoreStore(store)
+  const expectedHits = channel === 'title-empty' ? 0 : 1
+  check(`${channel}：真实新输入走正常评分`, r.normal === 1 && r.commentOnly === 0 && r.modelHits === expectedHits && llmCalls === calls + expectedHits && snapOf(bvid).text_sig !== before.text_sig && snapOf(bvid).comment_pol === 0)
+  await idle(channel)
+}
+
+const legacyId = 'BVinputLegacy'
+await seedEvent(legacyId)
+store.db.prepare("UPDATE scores SET text_sig='9:legacy' WHERE bvid=?").run(legacyId)
+store.setSubtitle(legacyId, '跌停割肉恐慌跑路', 'ok')
+const legacyBefore = snapOf(legacyId)
+await idle('非版本旧指纹')
+check('旧非版本 sig 普通 pending 完整冻结', JSON.stringify(snapOf(legacyId)) === JSON.stringify(legacyBefore))
+
+// only 范围先过滤：空目标不写元数据；非空目标不能消费其它待处理评论。
+await seedEvent('BVinputScopeA')
+await seedEvent('BVinputScopeB')
+confirmEmpty('BVinputScopeA')
+confirmEmpty('BVinputScopeB')
+const scopeBefore = snapOf('BVinputScopeB')
+const metaBefore = JSON.stringify(store.db.prepare('SELECT * FROM text_meta ORDER BY bvid').all())
+const empty = await m.scoreStore(store, { mode: 'force', only: [] })
+check('empty only 不入队且元数据零写', empty.scored === 0 && empty.kept === 0 && metaBefore === JSON.stringify(store.db.prepare('SELECT * FROM text_meta ORDER BY bvid').all()))
+const scope = await m.scoreStore(store, { only: ['BVinputScopeA'] })
+check('nonempty only 只消费指定目标', scope.normal === 0 && scope.commentOnly === 1 && JSON.stringify(scopeBefore) === JSON.stringify(snapOf('BVinputScopeB')))
+await m.scoreStore(store)
+
+store.deleteVideo('BVinputScopeA')
+check('SQLite：全记录删除同步清新快照', !store.textMetaOf('BVinputScopeA').score_sig)
+for (const [bvid, hour] of [['BVinputTrimOld', '09'], ['BVinputTrimNew', '11']]) {
+  store.upsertVideo({ ...mkV(bvid, 'trim-only'), pubdate: `2026-12-07T${hour}:00:00+08:00` })
+  store.upsertText({ bvid, comments: commentText, cmState: 'ok' })
+}
+await m.scoreStore(store)
+store.trimPerDay(1)
+check('SQLite：trim 清新快照而保留活记录', !store.textMetaOf('BVinputTrimOld').score_sig && !!store.textMetaOf('BVinputTrimNew').score_sig)
+
+// cleanup + 真正关闭重开：计数/两套基线不丢失，清理不是第二次消费。
+for (const subtitle of ['', '突破新高加仓']) {
+  const bvid = `BVinputCleanup${subtitle ? 'S' : 'C'}`
+  await seedEvent(bvid, subtitle, `${oldDay}T10:00:00+08:00`)
+  confirmEmpty(bvid)
+  await m.scoreStore(store)
+}
+const cleanMeta = Object.fromEntries(['BVinputCleanupS', 'BVinputCleanupC'].map((bvid) => [bvid, { ...store.textMetaOf(bvid) }]))
+store.cleanup(7)
+check('cleanup 清掉两种记录原文', !store.textsOf('BVinputCleanupS') && !store.textsOf('BVinputCleanupC'))
+await idle('cleanup 后')
+store.db.close()
+reopened.db.close()
+mockMount.store.db.close()
+const fresh = new m.Store()
+for (const [bvid, meta] of Object.entries(cleanMeta)) check(`${bvid}：重开保留全部元数据`, JSON.stringify(fresh.textMetaOf(bvid)) === JSON.stringify(meta))
+await idle('关闭重开后', fresh)
+const callsAfterOpen = llmCalls
+fresh.upsertText({ bvid: 'BVinputCleanupC', comments: commentText, cmState: 'ok' })
+const afterOpen = await m.scoreStore(fresh)
+check('cleanup 重开后原评论恢复仍补算', afterOpen.normal === 1 && afterOpen.commentOnly === 0 && fresh.db.prepare("SELECT comment_pol FROM scores WHERE bvid='BVinputCleanupC'").get().comment_pol > 0 && llmCalls === callsAfterOpen)
+fresh.db.close()
 
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)
