@@ -6,6 +6,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import vm from 'node:vm'
+import { fileURLToPath } from 'node:url'
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 const fails = []
 const check = (n, c, e = '') => { console.log((c ? '  ok   ' : '  FAIL ') + n + (e ? '  ' + e : '')); if (!c) fails.push(n) }
@@ -88,6 +90,14 @@ check('挂载了面板根节点', document.body.children.some((c) => c && c.id =
   const boxes = all2.filter((n) => n.tagName === 'input' && n.type === 'checkbox')
   check('设置里有 3 个勾选框', boxes.length >= 3, String(boxes.length))
 }
+
+// 表单不许被轮询冲掉：脏标记 + 焦点保护 + 草稿持久化，缺一条都会丢用户输入
+const src = fs.readFileSync(path.join(__dirname, '..', 'panel.js'), 'utf8')
+check('轮询前检查 dirty', /if \(dirty && !force\) return/.test(src))
+check('光标在设置里时不覆盖', /settings\.contains\(document\.activeElement\)/.test(src))
+check('输入即存草稿', /sessionStorage\.setItem\(DRAFT_KEY/.test(src))
+check('保存成功后清草稿', /clearDraft\(\)/.test(src))
+check('启动时恢复草稿', /readDraft\(\)/.test(src))
 
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)

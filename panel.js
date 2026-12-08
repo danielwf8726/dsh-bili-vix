@@ -442,6 +442,22 @@
   let drawSeries = []
   let catalog = { providers: [] }
   let dirty = false   // 用户在设置里改过、还没保存 → 轮询不许覆盖表单
+  // 未保存的草稿也存一份：面板重挂/页面刷新都不会把改到一半的配置弄丢
+  const DRAFT_KEY = 'bili-vix-draft-v1'
+  let draftTimer = 0
+  function saveDraft() {
+    clearTimeout(draftTimer)
+    draftTimer = setTimeout(() => {
+      try { sessionStorage.setItem(DRAFT_KEY, JSON.stringify(formPatch())) } catch { /* 隐私模式 */ }
+    }, 250)
+  }
+  function readDraft() {
+    try { const raw = sessionStorage.getItem(DRAFT_KEY); return raw ? JSON.parse(raw) : null } catch { return null }
+  }
+  function clearDraft() {
+    clearTimeout(draftTimer)
+    try { sessionStorage.removeItem(DRAFT_KEY) } catch { /* 忽略 */ }
+  }
 
   if (localStorage.getItem(KEY) === '1') root.classList.add('bvx-collapsed')
 
@@ -644,9 +660,11 @@
     })
   }
 
-  function syncSettings(force = false) {
+  function syncSettings(force = false, cfgOverride = null) {
     if (dirty && !force) return
-    const c = state.config
+    // 光标还在设置里（尤其正在填时间）就别动它，冲动是魔鬼
+    if (!force && settings.contains(document.activeElement)) return
+    const c = cfgOverride || state.config
     draftUps = JSON.parse(JSON.stringify(c.ups || []))
     draftTimes = (c.refreshTimes || ['09:30']).slice()
     renderUps()
@@ -672,9 +690,16 @@
     dirty = false
   }
 
-  // 任何输入都标记为脏，避免 60s 轮询把没保存的表单冲掉
-  settings.addEventListener('input', () => { dirty = true }, true)
-  settings.addEventListener('change', () => { dirty = true }, true)
+  // 任何输入都标记为脏并存草稿，避免轮询把没保存的表单冲掉
+  const markDirty = () => {
+    dirty = true
+    saveDraft()
+    if (msg && !msg.textContent.startsWith('保存')) msg.textContent = '有未保存的改动'
+  }
+  settings.addEventListener('input', markDirty, true)
+  settings.addEventListener('change', markDirty, true)
+  // 收起设置时如果还有草稿，保留着，重新打开能接着改
+  settings.addEventListener('focusout', () => { if (dirty) saveDraft() }, true)
 
   function fillModelSelects() {
     const curP = state.config.modelProvider || ''
@@ -760,7 +785,7 @@
     footer.style.display = showSettings ? 'none' : ''
     settings.style.display = showSettings ? '' : 'none'
     if (showSettings) {
-      syncSettings(true)
+      if (!dirty) syncSettings(true)
       loadEnv()
       if (!catalog.providers.length) loadModels(); else fillModelSelects()
     }
@@ -969,12 +994,8 @@
 
   async function saveForm() {
     const patch = formPatch()
-    // 采集窗口比保留窗口大 = 抓回来马上又删，白跑
-    if (patch.trimWindowDays > 0 && patch.backfillDays > patch.trimWindowDays) {
-      msg.textContent = `提醒：采集 ${patch.backfillDays} 天 > 保留 ${patch.trimWindowDays} 天，多抓的会立刻被删`
-    }
     const r = await api('/config', { method: 'POST', body: JSON.stringify(patch) })
-    if (r.ok) { state = await api('/state'); dirty = false }
+    if (r.ok) { state = await api('/state'); dirty = false; clearDraft() }
     return r
   }
 
@@ -1034,6 +1055,17 @@
         if (!s || !s.config) throw new Error(s?.error || '返回格式不对')
         state = s
         render()
+        // 有没保存的草稿：把它填回表单，顺便标成「未保存」，别让刷新把改动吞了
+        const draft = readDraft()
+        if (draft && Object.keys(draft).length) {
+          try {
+            syncSettings(true, draft)
+            if (draft.modelProvider != null) selProvider.value = draft.modelProvider
+            if (draft.modelId != null) fillModelSelects(), selProvider.value = draft.modelProvider, selModel.value = draft.modelId
+            dirty = true
+            msg.textContent = '有未保存的改动（面板刷新没丢，记得点保存）'
+          } catch { /* 草稿坏了就当没有 */ }
+        }
         if (state.version && verLess(state.version, PANEL_MIN_SERVER)) {
           footL.textContent = `服务端 ${state.version} 旧于面板，请完全退出 DSH 重开（新按钮会 404）`
           badge.textContent = '待重启'
