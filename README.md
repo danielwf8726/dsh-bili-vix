@@ -216,6 +216,7 @@ node tests/panel_load.mjs     # 面板脚本加载自检
 node tests/panel_actions.mjs  # 按钮点击是否真的发请求
 node tests/migration.mjs      # 老库升级 / JSON 备份导回
 node tests/schedule.mjs       # 定时补跑语义
+node tests/schedule_slot.mjs  # 档位记账：跑完记账、失败不记账、忙时静默跳过
 node tests/purge_demo.mjs     # 演示数据清理
 node tests/up_weight.mjs      # UP 权重只影响重绘
 node tests/consistency.mjs    # 时区归属日 / 重打分留旧分 / 抓取失败不覆盖 / 任务锁 / 固定强度标尺 / 输入指纹

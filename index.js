@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.35'
+const VERSION = '0.7.36'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
@@ -1880,6 +1880,16 @@ export async function refresh(store, { demo = false } = {}) {
       errors: stats.errors.slice(0, 3),
     }
     log(`刷新完成：${LAST.message}`)
+    // 这一档跑完了就记账，不管是谁触发的（手动点 / 定时补跑）。
+    // 记的是「当前已到点的那一档」，所以 10:20 的档即便 10:28 才跑完，也不会被下一跳重复触发。
+    try {
+      if (LAST.ok) {
+        const due = dueSlot(cfg, new Date())
+        if (due) store.setConfig({ lastRefresh: { day: cnToday(), slot: due } })
+      }
+    } catch (err) {
+      logErr('记录刷新档位失败：' + (err?.message ?? err))
+    }
     return LAST
   } catch (err) {
     logErr('刷新失败：' + (err?.message ?? err))
@@ -2169,14 +2179,12 @@ function startTimer(store) {
       // 跨天自动失效（day 变了就重新算），重启后也不重复跑同一档。
       const last = cfg.lastRefresh || {}
       if (last.day === day && last.slot === due) return
+      // 已经有任务在跑（多半就是这一档在采）：安静跳过，别每 30 秒刷一行日志
+      if (taskRunning()) return
       log(`定时刷新 ${day} ${due}${last.day === day ? '' : '（补跑）'}`)
-      // 先跑再记账：忙/失败不写 lastRefresh，30 秒后的下一跳会自然补跑
+      // 档位记账在 refresh() 成功之后统一做：手动点的刷新也算这一档跑过了
       const r = await withTask('refresh', () => refresh(store))
-      if (r.busy || r.ok === false) {
-        log(`定时刷新没跑成：${r.error || r.message || '正忙'}（下轮重试）`)
-        return
-      }
-      store.setConfig({ lastRefresh: { day, slot: due } })
+      if (r.busy || r.ok === false) log(`定时刷新没跑成：${r.error || r.message || '正忙'}（下轮重试）`)
     } catch (err) {
       log('定时刷新失败：' + (err?.message ?? err))
     }
