@@ -10,7 +10,7 @@
  *   4. 合成：强度 × 方向，view^α 与发稿时间加权
  *   5. 区间：可按沪深300 回溯 N 天自动标定最优阈值
  *   6. 一键装 CLI + 面板扫码登录（独立可用）
- *   7. HTTP + 注入面板（右下角可折叠小窗）
+ *   7. HTTP + 注入面板（左下角可折叠小窗）
  */
 
 import fs from 'node:fs'
@@ -25,7 +25,7 @@ const execFileP = promisify(execFile)
 const PLUGIN_NAME = 'dsh-bili-vix'
 const ROUTE_BASE = '/api/bili-vix'
 const PANEL_JS = '/dsh-bili-vix/panel.js'
-const VERSION = '0.7.32'
+const VERSION = '0.7.33'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = path.join(DSH_HOME, 'bili-vix')
