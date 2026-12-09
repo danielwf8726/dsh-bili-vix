@@ -400,13 +400,11 @@
 
   let logCursor = 0
   let logOn = false
-  // 后端时间戳是 UTC 的 ISO 串，直接切出来会显示成 UTC 时间；统一按东八区显示
-  const CN_MS = 8 * 3600e3
+  // 后端时间戳是 UTC 的 ISO 串，直接切字符串会显示成 UTC；按浏览器本地时区渲染
   const hhmmss = (iso) => {
     const d = new Date(iso)
     if (Number.isNaN(d.getTime())) return String(iso ?? '').slice(11, 19)
-    const t = new Date(d.getTime() + CN_MS)
-    return [t.getUTCHours(), t.getUTCMinutes(), t.getUTCSeconds()]
+    return [d.getHours(), d.getMinutes(), d.getSeconds()]
       .map((n) => String(n).padStart(2, '0')).join(':')
   }
   const fmt = (x) => `${hhmmss(x.t)} ${x.msg}`
