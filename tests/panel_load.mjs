@@ -98,6 +98,7 @@ check('光标在设置里时不覆盖', /settings\.contains\(document\.activeEle
 check('输入即存草稿', /sessionStorage\.setItem\(DRAFT_KEY/.test(src))
 check('保存成功后清草稿', /clearDraft\(\)/.test(src))
 check('启动时恢复草稿', /readDraft\(\)/.test(src))
+check('日志时间按东八区显示（不是 UTC 切片）', /CN_MS = 8 \* 3600e3/.test(src) && !/x\.t\.slice\(11, 19\)/.test(src))
 
 console.log(fails.length ? `\nFAILED ${fails.length}: ${fails.join(', ')}` : '\nALL PASS')
 process.exit(fails.length ? 1 : 0)

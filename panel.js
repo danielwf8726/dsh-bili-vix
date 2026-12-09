@@ -400,7 +400,16 @@
 
   let logCursor = 0
   let logOn = false
-  const fmt = (x) => `${x.t.slice(11, 19)} ${x.msg}`
+  // 后端时间戳是 UTC 的 ISO 串，直接切出来会显示成 UTC 时间；统一按东八区显示
+  const CN_MS = 8 * 3600e3
+  const hhmmss = (iso) => {
+    const d = new Date(iso)
+    if (Number.isNaN(d.getTime())) return String(iso ?? '').slice(11, 19)
+    const t = new Date(d.getTime() + CN_MS)
+    return [t.getUTCHours(), t.getUTCMinutes(), t.getUTCSeconds()]
+      .map((n) => String(n).padStart(2, '0')).join(':')
+  }
+  const fmt = (x) => `${hhmmss(x.t)} ${x.msg}`
 
   async function pullLogs() {
     if (!logOn) return
@@ -567,7 +576,7 @@
       badge.textContent = '无数据'
     }
     const l = state.last || {}
-    footL.textContent = l.at ? `${l.message || ''} · ${l.at.slice(5, 16).replace('T', ' ')}` : (l.message || '未运行')
+    footL.textContent = l.at ? `${l.message || ''} · ${hhmmss(l.at)}` : (l.message || '未运行')
     chart.innerHTML = svgFor(drawSeries, state.config.bands)
     chart.append(tip)
     // 关键：设置面板打开且用户改过东西时，轮询只更新头部/曲线，别动表单
